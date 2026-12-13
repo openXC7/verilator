@@ -41,7 +41,7 @@ void sdc_create_clock_set_waveform(Callback& callback, const Lexer& lexer, Creat
 
 void sdc_create_clock_add_targets(Callback& callback, const Lexer& lexer, CreateClock& sdc_create_clock, StringGroup target_group) {
     assert(target_group.type == StringGroupType::STRING || target_group.type == StringGroupType::PORT
-           || target_group.type == StringGroupType::PIN);
+           || target_group.type == StringGroupType::PIN || target_group.type == StringGroupType::NET);
 
     if(!sdc_create_clock.targets.strings.empty()) {
         sdc_error_wrap(callback, lexer.lineno(), lexer.text(), "Can only define a single set of targets for clock creation. "
@@ -206,7 +206,7 @@ void sdc_set_false_path_add_to_from_group(Callback& callback, const Lexer& lexer
                                                             SetFalsePath& sdc_set_false_path, 
                                                             StringGroup group, 
                                                             FromToType to_from_dir) {
-    assert(group.type == StringGroupType::CLOCK || group.type == StringGroupType::STRING);
+    assert(group.type != StringGroupType::NET);  // clocks, or ports, pins or cells (XDC)
 
     //Error checking
     if(to_from_dir == FromToType::FROM) {
@@ -254,7 +254,7 @@ void sdc_set_min_max_delay_set_value(Callback& callback, const Lexer& lexer, Set
 }
 
 void sdc_set_min_max_delay_add_to_from_group(Callback& callback, const Lexer& lexer, SetMinMaxDelay& sdc_set_min_max_delay, StringGroup group, FromToType to_from_dir) {
-    assert(group.type == StringGroupType::CLOCK || group.type == StringGroupType::STRING);
+    assert(group.type != StringGroupType::NET);  // clocks, or ports, pins or cells (XDC)
 
     //Error checking
     if(to_from_dir == FromToType::FROM) {

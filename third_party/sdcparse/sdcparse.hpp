@@ -178,7 +178,8 @@ enum class StringGroupType {
     PORT, 
     CLOCK,
     CELL,
-    PIN
+    PIN,
+    NET
 };
 
 /*

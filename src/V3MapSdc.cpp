@@ -132,6 +132,7 @@ class Collector final : public sdcparse::Callback {
     V3MapSdcConstraints& m_out;  // the constraints being collected
     std::string& m_error;  // first parse error, if any
     int m_line = 0;  // line of the command being parsed, for messages
+    int m_errorLine = 0;  // line of the first parse error
 
     static std::vector<std::string> strings(const sdcparse::StringGroup& g) { return g.strings; }
     void unsupported(const std::string& what) {
@@ -167,6 +168,7 @@ public:
     Collector(V3MapSdcConstraints& out, std::string& error)
         : m_out{out}
         , m_error{error} {}
+    int errorLine() const { return m_errorLine; }
     void start_parse() override {}
     void filename(std::string) override {}
     void lineno(int line_num) override { m_line = line_num; }
@@ -238,6 +240,7 @@ public:
     void parse_error(const int curr_lineno, const std::string& near_text,
                      const std::string& msg) override {
         if (!m_error.empty()) return;
+        m_errorLine = curr_lineno;
         m_error = m_out.filename + ":" + std::to_string(curr_lineno) + ": " + msg
                   + (near_text.empty() ? "" : " near '" + near_text + "'");
     }
@@ -274,21 +277,55 @@ bool V3MapSdcRead(const std::string& filename, V3MapSdcConstraints& out, std::st
         for (const std::string& w : skipped) s += (s.empty() ? "" : ", ") + w;
         out.warnings.push_back(filename + ": skipped non-timing commands: " + s);
     }
-    FILE* const fp = openTempFile();
-    if (!fp) {
-        error = "cannot create a temporary file for the constraints";
-        return false;
+    // A statement libsdcparse cannot read (a Vivado object query it does not know, such as -filter or
+    // -of_objects) is reported and left out, and the file read again without it; the timing
+    // statements it does read are kept.  Each pass drops one statement, so this ends.
+    std::string lines = text;
+    const size_t nClocks = out.clocks.size(), nIos = out.ios.size(), nPaths = out.paths.size();
+    for (;;) {
+        out.clocks.resize(nClocks);
+        out.ios.resize(nIos);
+        out.paths.resize(nPaths);
+        const size_t nWarnings = out.warnings.size();
+        FILE* const fp = openTempFile();
+        if (!fp) {
+            error = "cannot create a temporary file for the constraints";
+            return false;
+        }
+        std::fwrite(lines.data(), 1, lines.size(), fp);
+        std::rewind(fp);
+        std::string perr;
+        Collector cb{out, perr};
+        try {
+            sdcparse::sdc_parse_file(fp, cb, filename.c_str());
+        } catch (const std::exception& e) {
+            if (perr.empty()) perr = filename + ": " + e.what();
+        }
+        std::fclose(fp);
+        if (perr.empty()) return true;
+        out.warnings.resize(nWarnings);  // the failed pass's own warnings come again next pass
+        // the statement at (or, for an error at its end of line, just before) the error's line
+        std::vector<size_t> starts{0};
+        for (size_t i = 0; i < lines.size(); ++i)
+            if (lines[i] == '\n') starts.push_back(i + 1);
+        int ln = cb.errorLine();
+        auto blank = [&](int l) {
+            if (l < 1 || size_t(l) >= starts.size()) return true;
+            const size_t b = starts[l - 1];
+            const size_t e = lines.find('\n', b);
+            return lines.find_first_not_of(" \t", b) >= e;
+        };
+        while (ln > 1 && blank(ln)) --ln;
+        if (blank(ln)) {  // nothing to drop: report the error as it is
+            error = perr;
+            return false;
+        }
+        const size_t b = starts[ln - 1];
+        const size_t e = lines.find('\n', b);
+        out.warnings.push_back(perr + "; the statement \"" + firstWord(lines.substr(b, e - b))
+                               + " ...\" is not applied");
+        lines.erase(b, e - b);
     }
-    std::fwrite(text.data(), 1, text.size(), fp);
-    std::rewind(fp);
-    Collector cb{out, error};
-    try {
-        sdcparse::sdc_parse_file(fp, cb, filename.c_str());
-    } catch (const std::exception& e) {
-        if (error.empty()) error = filename + ": " + e.what();
-    }
-    std::fclose(fp);
-    return error.empty();
 }
 
 bool V3MapSdcReadPins(const std::string& filename, V3MapSdcConstraints& out, std::string& error) {
