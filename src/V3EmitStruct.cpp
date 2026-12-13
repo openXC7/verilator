@@ -621,6 +621,9 @@ private:
     void warn(const std::string& msg) {
         m_warnings.push_back(msg);
         UINFO(4, "struct warning: " << msg);
+        // (on the console too: in the mapping flow no structural netlist is
+        // written for the comment to land in)
+        std::cerr << "%Warning-STRUCT: " << msg << "\n";
     }
     // A construct synthesis does not understand: stop rather than emit a
     // netlist that silently differs from the source
@@ -722,6 +725,13 @@ private:
 
     // Ensure an expression is a plain identifier or literal (so that it can be
     // bit-selected or used as a mux/dff operand without re-evaluation).
+    // A parameter value as a sized hex literal: an unsized decimal is only
+    // 32 bits for Verilog tools (Vivado rejects 18446744073709551615)
+    static std::string sizedHex(uint64_t v, int w) {
+        std::ostringstream o;
+        o << w << "'h" << std::hex << v;
+        return o.str();
+    }
     SExpr materialize(const SExpr& e) {
         if (e.isIdent || e.isConst) return e;
         const SExpr w = newWire(e.width);
@@ -789,7 +799,7 @@ private:
         if (m_seq) m_regsInBlock.emplace_back(q, width);
         SItem& it = addCell(m_negedge ? "dffn_en" : "dff_en", newName("dff"));
         it.params = {{"WIDTH", std::to_string(width)},
-                     {"RESET_VAL", std::to_string(resetVal)},
+                     {"RESET_VAL", sizedHex(resetVal, std::min(width, 64))},
                      {"IS_ASYNC", (useRst && !ownRstp && m_rstAsync) ? "1" : "0"}};
         pinIn(it, "clk", m_clk);
         if (ownRstp) {
@@ -1311,8 +1321,26 @@ private:
                 return mask(arr[i], w);
             }
             if (AstSel* const sp = VN_CAST(ep, Sel)) {
-                const uint64_t from = eval(sp->fromp());
                 const uint64_t lsb = eval(sp->lsbp());
+                if (sp->fromp()->width() > 64) {
+                    // A slice of a constant wider than 64 bits (a table held in a
+                    // localparam): taken from the constant itself, as the slice
+                    // is narrow even when its source is not
+                    const AstConst* cp = VN_CAST(sp->fromp(), Const);
+                    if (!cp) {
+                        if (const AstVarRef* const vp = VN_CAST(sp->fromp(), VarRef))
+                            cp = VN_CAST(vp->varp()->valuep(), Const);
+                    }
+                    if (!cp || !cp->num().isNumber() || cp->num().isFourState()) return fail();
+                    const int sw = sp->widthConst();
+                    if (lsb >= static_cast<uint64_t>(cp->width())) return 0;
+                    const uint64_t msb
+                        = std::min<uint64_t>(lsb + sw - 1, static_cast<uint64_t>(cp->width() - 1));
+                    V3Number slice{const_cast<AstSel*>(sp), static_cast<int>(msb - lsb + 1)};
+                    slice.opSel(cp->num(), static_cast<uint32_t>(msb), static_cast<uint32_t>(lsb));
+                    return mask(slice.toUQuad(), sw);
+                }
+                const uint64_t from = eval(sp->fromp());
                 if (lsb >= 64) return 0;
                 return mask(from >> lsb, sp->widthConst());
             }
@@ -1631,7 +1659,7 @@ private:
                     if (lo < 0) continue;
                     uint64_t part = lo >= 64 ? 0 : (v >> lo);
                     if (w > 0 && w < 64) part &= (uint64_t{1} << w) - 1;
-                    if (part) it.params.emplace_back("INIT_VAL", std::to_string(part));
+                    if (part) it.params.emplace_back("INIT_VAL", sizedHex(part, 64));
                 }
             }
         };
@@ -2811,7 +2839,14 @@ private:
     SExpr sliceOf(const SExpr& v, int lo, int w) {
         if (v.hasVal) return constExpr(maskTo(v.val >> lo, w), w);
         if (lo == 0 && w == v.width) return v;  // all of it (a scalar has no bit 0 to name)
-        const SExpr m = materialize(v);
+        // A literal too wide for its value to be kept (over 64 bits) cannot be
+        // sliced in the text (128'h0[127:27] is not Verilog): through a wire
+        SExpr m = materialize(v);
+        if (m.isConst) {
+            const SExpr cw = newWire(v.width);
+            addAssign(cw.text, v);
+            m = cw;
+        }
         SExpr e;
         e.text = w == 1
                      ? m.text + "[" + std::to_string(lo) + "]"
@@ -4344,6 +4379,14 @@ private:
         // hold and decides whether they are a latch or an error.
         if (m_seq || m_latch || (m_comb && !m_localKeys.count(rootIdent(key)))) {
             return readKey(key, env, false);
+        }
+        // A local with a value from earlier in the block (an inlined function's
+        // argument is bound to its actual on entry) holds that value
+        {
+            std::string base;
+            int lo, w;
+            const std::string root = splitSliceKey(key, base, lo, w) ? base : key;
+            if (env.cur.count(key) || env.cur.count(root)) return readKey(key, env, true);
         }
         warn("Incomplete if for " + key + " - using default 0");
         return constExpr(0, widthOfKey(key));
@@ -7117,7 +7160,10 @@ static void emitStructTo(std::ostream& os) {
         if (modp->dead()) continue;
         if (V3EmitStruct::isBlackbox(modp)) {
             // kept as instances only, but declared (ports and directions) so
-            // the netlist tools know which pins are outputs
+            // the netlist tools know which pins are outputs -- except a library
+            // cell (`celldefine, or read with -v/-y): the tool the netlist goes
+            // to has its own, which a declaration here would replace
+            if (modp->inLibrary()) continue;
             const std::string name = V3EmitStruct::cellTypeName(modp);
             if (bbDeclared.count(name)) continue;
             bbDeclared.insert(name);
