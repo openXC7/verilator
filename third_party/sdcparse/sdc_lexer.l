@@ -90,6 +90,7 @@ ESCAPED_STR (\{{WS}*[^ \t]*{WS}*\})
 "get_clocks"                    { return sdcparse::Parser::make_CMD_GET_CLOCKS(); }
 "get_cells"                     { return sdcparse::Parser::make_CMD_GET_CELLS(); }
 "get_pins"                      { return sdcparse::Parser::make_CMD_GET_PINS(); }
+"get_nets"                      { return sdcparse::Parser::make_CMD_GET_NETS(); }
 
 "-period"                       { return sdcparse::Parser::make_ARG_PERIOD(); }
 "-name"                         { return sdcparse::Parser::make_ARG_NAME(); }

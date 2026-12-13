@@ -112,6 +112,7 @@ using namespace sdcparse;
 %token CMD_GET_CLOCKS "get_clocks"
 %token CMD_GET_CELLS "get_cells"
 %token CMD_GET_PINS "get_pins"
+%token CMD_GET_NETS "get_nets"
 
 %token ARG_PERIOD "-period"
 %token ARG_WAVEFORM "-waveform"
@@ -163,7 +164,7 @@ using namespace sdcparse;
 %type <SetDisableTiming> cmd_set_disable_timing
 %type <SetTimingDerate> cmd_set_timing_derate
 
-%type <StringGroup> stringGroup cmd_get_ports cmd_get_clocks cmd_get_cells cmd_get_pins
+%type <StringGroup> stringGroup cmd_get_ports cmd_get_clocks cmd_get_cells cmd_get_pins cmd_get_nets netlistObjects
 
 /* Top level rule */
 %start sdc_commands
@@ -194,6 +195,7 @@ cmd_create_clock: CMD_CREATE_CLOCK                          { $$ = CreateClock()
                                                             }
     | cmd_create_clock LSPAR cmd_get_ports RSPAR            { $$ = $1; sdc_create_clock_add_targets(callback, lexer, $$, $3); }
     | cmd_create_clock LSPAR cmd_get_pins RSPAR             { $$ = $1; sdc_create_clock_add_targets(callback, lexer, $$, $3); }
+    | cmd_create_clock LSPAR cmd_get_nets RSPAR             { $$ = $1; sdc_create_clock_add_targets(callback, lexer, $$, $3); }
     | cmd_create_clock string                               { $$ = $1; sdc_create_clock_add_targets(callback, lexer, $$, 
                                                                         make_sdc_string_group(sdcparse::StringGroupType::STRING, $2)); 
                                                             }
@@ -229,6 +231,8 @@ cmd_set_false_path: CMD_SET_FALSE_PATH                      { $$ = SetFalsePath(
     | cmd_set_false_path ARG_TO   LSPAR cmd_get_clocks RSPAR    { $$ = $1; sdc_set_false_path_add_to_from_group(callback, lexer, $$, $4, FromToType::TO  ); }
     | cmd_set_false_path ARG_FROM LCPAR stringGroup RCPAR       { $$ = $1; sdc_set_false_path_add_to_from_group(callback, lexer, $$, $4, FromToType::FROM); }
     | cmd_set_false_path ARG_TO   LCPAR stringGroup RCPAR       { $$ = $1; sdc_set_false_path_add_to_from_group(callback, lexer, $$, $4, FromToType::TO  ); }
+    | cmd_set_false_path ARG_FROM LSPAR netlistObjects RSPAR { $$ = $1; sdc_set_false_path_add_to_from_group(callback, lexer, $$, $4, FromToType::FROM); }
+    | cmd_set_false_path ARG_TO   LSPAR netlistObjects RSPAR { $$ = $1; sdc_set_false_path_add_to_from_group(callback, lexer, $$, $4, FromToType::TO  ); }
     | cmd_set_false_path ARG_FROM     string                { $$ = $1; sdc_set_false_path_add_to_from_group(callback, lexer, $$, 
                                                                     make_sdc_string_group(sdcparse::StringGroupType::STRING, $3), 
                                                                     FromToType::FROM); 
@@ -245,6 +249,8 @@ cmd_set_max_delay: CMD_SET_MAX_DELAY                        { $$ = SetMinMaxDela
     | cmd_set_max_delay ARG_TO   LSPAR cmd_get_clocks RSPAR { $$ = $1; sdc_set_min_max_delay_add_to_from_group(callback, lexer, $$, $4, FromToType::TO  ); }
     | cmd_set_max_delay ARG_FROM LCPAR stringGroup RCPAR    { $$ = $1; sdc_set_min_max_delay_add_to_from_group(callback, lexer, $$, $4, FromToType::FROM); }
     | cmd_set_max_delay ARG_TO   LCPAR stringGroup RCPAR    { $$ = $1; sdc_set_min_max_delay_add_to_from_group(callback, lexer, $$, $4, FromToType::TO  ); }
+    | cmd_set_max_delay ARG_FROM LSPAR netlistObjects RSPAR { $$ = $1; sdc_set_min_max_delay_add_to_from_group(callback, lexer, $$, $4, FromToType::FROM); }
+    | cmd_set_max_delay ARG_TO   LSPAR netlistObjects RSPAR { $$ = $1; sdc_set_min_max_delay_add_to_from_group(callback, lexer, $$, $4, FromToType::TO  ); }
     | cmd_set_max_delay ARG_FROM     string                 { $$ = $1; sdc_set_min_max_delay_add_to_from_group(callback, lexer, $$, 
                                                                     make_sdc_string_group(sdcparse::StringGroupType::STRING, $3), 
                                                                     FromToType::FROM);
@@ -261,6 +267,8 @@ cmd_set_min_delay: CMD_SET_MIN_DELAY                        { $$ = SetMinMaxDela
     | cmd_set_min_delay ARG_TO   LSPAR cmd_get_clocks RSPAR { $$ = $1; sdc_set_min_max_delay_add_to_from_group(callback, lexer, $$, $4, FromToType::TO  ); }
     | cmd_set_min_delay ARG_FROM LCPAR stringGroup RCPAR    { $$ = $1; sdc_set_min_max_delay_add_to_from_group(callback, lexer, $$, $4, FromToType::FROM); }
     | cmd_set_min_delay ARG_TO   LCPAR stringGroup RCPAR    { $$ = $1; sdc_set_min_max_delay_add_to_from_group(callback, lexer, $$, $4, FromToType::TO  ); }
+    | cmd_set_min_delay ARG_FROM LSPAR netlistObjects RSPAR { $$ = $1; sdc_set_min_max_delay_add_to_from_group(callback, lexer, $$, $4, FromToType::FROM); }
+    | cmd_set_min_delay ARG_TO   LSPAR netlistObjects RSPAR { $$ = $1; sdc_set_min_max_delay_add_to_from_group(callback, lexer, $$, $4, FromToType::TO  ); }
     | cmd_set_min_delay ARG_FROM     string                 { $$ = $1;
                                                               sdc_set_min_max_delay_add_to_from_group(callback, lexer, $$, 
                                                                     make_sdc_string_group(sdcparse::StringGroupType::STRING, $3), 
@@ -361,6 +369,17 @@ cmd_get_clocks: CMD_GET_CLOCKS              { $$ = StringGroup(StringGroupType::
 cmd_get_cells: CMD_GET_CELLS            { $$ = StringGroup(StringGroupType::CELL); }
     | cmd_get_cells LCPAR stringGroup RCPAR { $$ = $1; sdc_string_group_add_strings($$, $3); }
     | cmd_get_cells string              { $$ = $1; sdc_string_group_add_string($$, $2); }
+    ;
+
+cmd_get_nets: CMD_GET_NETS            { $$ = StringGroup(StringGroupType::NET); }
+    | cmd_get_nets LCPAR stringGroup RCPAR { $$ = $1; sdc_string_group_add_strings($$, $3); }
+    | cmd_get_nets string              { $$ = $1; sdc_string_group_add_string($$, $2); }
+    ;
+
+/* the netlist objects a path constraint may start or end at, besides clocks (Vivado XDC) */
+netlistObjects: cmd_get_ports { $$ = $1; }
+    | cmd_get_pins            { $$ = $1; }
+    | cmd_get_cells           { $$ = $1; }
     ;
 
 cmd_get_pins: CMD_GET_PINS            { $$ = StringGroup(StringGroupType::PIN); }
