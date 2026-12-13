@@ -20,8 +20,12 @@ ______________________________________________________________________
   Generate them with `HARNESS_UPDATE_GOLDEN=1 python3 t/<name>.py` -- never
   hand-write them; the harness normalizes paths, version markers, and line numbers
   that hand edits get wrong.
-- **Run one test from the repository root:** `test_regress/t/t_<name>.py`. When
-  running from a checkout, set `VERILATOR_ROOT` to the checkout root first so the
+- **Run one test from the repository root:** `test_regress/t/t_<name>.py`.
+- **Run multiple tests from the repository root:** `test_regress/t/t_<name>.py` followed
+  by all other test `.py` on the same command line.
+- When running tests, **do not pipe** to `head` as termination will truncate
+  results, redirect output to a file and read that.
+- When running from a checkout, set `VERILATOR_ROOT` to the checkout root first so the
   harness compiles the generated C++ against the right headers.
 - **`test.compile()` defaults are richer than they look:** the vlt driver
   auto-injects `--exe` and a generated main, and `assert property` fires its
@@ -84,6 +88,8 @@ ______________________________________________________________________
 
 - Never hand-write or hand-edit `.out` goldens -- regenerate with
   `HARNESS_UPDATE_GOLDEN=1`.
+- Never use a `.tree` file as a `.out` golden, it will result in too many
+  differences as the internals change.
 - When a feature lands, remove its now-supported entries from `t_*_unsup.v` /
   `t_*_bad.v` in the same change and regenerate the goldens -- stale entries no
   longer error and reviewers will flag them.

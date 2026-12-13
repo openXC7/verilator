@@ -366,7 +366,7 @@ AstVarScope* TriggerKit::newTrigVec(const std::string& name) const {
 
 uint32_t TriggerKit::extraTriggerIndex(uint32_t index) const {
     UASSERT(index <= m_nExtraWords * WORD_SIZE, "Invalid external trigger index");
-    return index + m_nSenseWords * WORD_SIZE;
+    return index + nSenses();
 }
 
 std::set<uint32_t> TriggerKit::triggerIndices(const AstSenTree* senTreep, bool pre) const {
@@ -407,7 +407,7 @@ void TriggerKit::addExtraTriggerAssignment(AstVarScope* vscp, uint32_t index) co
 // Creates: trigger[bit] = (vscp != prev); prev = vscp;
 void TriggerKit::addValueChangeTriggerAssignment(AstNetlist* netlistp, AstCFunc* initFuncp,
                                                  AstVarScope* instVscp, uint32_t index) const {
-    index += m_nSenseWords * WORD_SIZE;
+    index += nSenses();
     const uint32_t wordIndex = index / WORD_SIZE;
     const uint32_t bitIndex = index % WORD_SIZE;
 
@@ -415,16 +415,19 @@ void TriggerKit::addValueChangeTriggerAssignment(AstNetlist* netlistp, AstCFunc*
     FileLine* const flp = netlistp->fileline();
     AstNodeDType* const dtypep = instVscp->dtypep()->skipRefp();
 
+    // Queues and dynamic arrays compare element by element, so check their element type
+    const AstNodeDType* elemDtypep = dtypep;
+    while (VN_IS(elemDtypep, QueueDType) || VN_IS(elemDtypep, DynArrayDType)) {
+        elemDtypep = elemDtypep->subDTypep()->skipRefp();
+    }
+    // Events cannot be compared, also when nested deeper, e.g. in a queue of event arrays
+    const AstNodeDType* leafDtypep = elemDtypep;
+    while (leafDtypep->isNonPackedArray()) leafDtypep = leafDtypep->subDTypep()->skipRefp();
     // Reject types that do not support value-change comparison
-    if (const AstBasicDType* const bdtypep = VN_CAST(dtypep, BasicDType)) {
-        if (bdtypep->isEvent() || bdtypep->isString()
-            || bdtypep->keyword() == VBasicDTypeKwd::CHANDLE) {
-            instVscp->v3warn(E_UNSUPPORTED, "Unsupported: virtual interface trigger on "
-                                                << dtypep->prettyDTypeNameQ() << " type");
-            return;
-        }
-    } else if (!VN_IS(dtypep, PackArrayDType) && !VN_IS(dtypep, UnpackArrayDType)
-               && !VN_IS(dtypep, NodeUOrStructDType) && !VN_IS(dtypep, ClassRefDType)) {
+    const AstBasicDType* const bdtypep = VN_CAST(elemDtypep, BasicDType);
+    if (leafDtypep->isEvent() || (bdtypep && bdtypep->keyword() == VBasicDTypeKwd::CHANDLE)
+        || (!bdtypep && !VN_IS(elemDtypep, PackArrayDType) && !VN_IS(elemDtypep, UnpackArrayDType)
+            && !VN_IS(elemDtypep, NodeUOrStructDType) && !VN_IS(elemDtypep, ClassRefDType))) {
         instVscp->v3warn(E_UNSUPPORTED, "Unsupported: virtual interface trigger on "
                                             << dtypep->prettyDTypeNameQ() << " type");
         return;
@@ -458,7 +461,7 @@ void TriggerKit::addValueChangeTriggerAssignment(AstNetlist* netlistp, AstCFunc*
         cmhp->dtypeSetBit();
         neqp = cmhp;
     } else {
-        neqp = new AstNeq{flp, rdInst(instVscp), rdPrev(prevVscp)};
+        neqp = AstNeq::newTyped(flp, rdInst(instVscp), rdPrev(prevVscp));
     }
 
     // Build post-update: prev = inst
@@ -815,7 +818,7 @@ class AwaitBeforeTrigVisitor final : public VNVisitor {
     // Every awaited SenTree
     std::vector<BeforeTrig> m_beforeTrigs;
     // Map containing vectors of SenItems that share the same prevValue variable
-    std::unordered_map<VNRef<AstNode>, std::vector<AstSenItem*>> m_senExprToSenItem;
+    std::unordered_map<VNRef<AstNode>, std::vector<const AstSenItem*>> m_senExprToSenItem;
 
     // METHODS
     // Returns node which is used for grouping SenItems in `m_senExprToSenItem`
@@ -827,19 +830,18 @@ class AwaitBeforeTrigVisitor final : public VNVisitor {
     // Populates `m_senExprToSenItem` with every group of SenItems that share the same prevValue
     // variable. Groups that contain only one type of an edge are omitted.
     void fillSenExprToSenItem() {
-        for (const BeforeTrig& beforeTrig : m_beforeTrigs) {
-            for (AstSenItem* const senItemp : beforeTrig.m_senTreep->sensespList()) {
-                const VEdgeType edge = senItemp->edgeType();
-                if (edge.anEdge() || edge == VEdgeType::ET_CHANGED
-                    || edge == VEdgeType::ET_HYBRID) {
-                    m_senExprToSenItem[*getSenHashNode(senItemp)].push_back(senItemp);
-                }
+        for (uint32_t i = 0; i < m_trigKit.nSenses(); ++i) {
+            const AstSenItem* const senItemp = m_trigKit.trigIdx2SenItem()[i];
+            if (!senItemp) continue;  // Word-alignment padding.
+            const VEdgeType edge = senItemp->edgeType();
+            if (edge.anEdge() || edge == VEdgeType::ET_CHANGED || edge == VEdgeType::ET_HYBRID) {
+                m_senExprToSenItem[*getSenHashNode(senItemp)].push_back(senItemp);
             }
         }
 
         std::vector<VNRef<AstNode>> toRemove;
         for (const auto& senExprToSenTree : m_senExprToSenItem) {
-            std::vector<AstSenItem*> senItemps = senExprToSenTree.second;
+            const std::vector<const AstSenItem*>& senItemps = senExprToSenTree.second;
             toRemove.push_back(senExprToSenTree.first);
             for (size_t i = 1; i < senItemps.size(); ++i) {
                 if (senItemps[i]->edgeType() != senItemps[i - 1]->edgeType()) {
@@ -984,7 +986,7 @@ public:
                     emplaceAt(m_senExprBuilder.build(itemp).first, idx);
                     auto iter = m_senExprToSenItem.find(*getSenHashNode(itemp));
                     if (iter != m_senExprToSenItem.end()) {
-                        for (AstSenItem* const additionalItemp : iter->second) {
+                        for (const AstSenItem* const additionalItemp : iter->second) {
                             const size_t idx = m_trigKit.senItem2TrigIdx(additionalItemp);
                             emplaceAt(m_senExprBuilder.build(additionalItemp).first, idx);
                         }

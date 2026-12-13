@@ -54,6 +54,7 @@ class LinkParseVisitor final : public VNVisitor {
     AstNodeModule* m_valueModp = nullptr;  // Module to move initial values into
     AstNodeModule* m_modp = nullptr;  // Current module
     bool m_inInterface = false;  // True when inside interface declaration
+    bool m_inWaitCond = false;  // True when inside wait condition
     AstNodeProcedure* m_procedurep = nullptr;  // Current procedure
     AstNodeFTask* m_ftaskp = nullptr;  // Current task
     AstRSProd* m_rsProdp = nullptr;  // Current randsequence production
@@ -851,7 +852,12 @@ class LinkParseVisitor final : public VNVisitor {
     }
     void visit(AstWait* nodep) override {
         cleanFileline(nodep);
-        iterateChildren(nodep);
+        {
+            VL_RESTORER(m_inWaitCond);
+            m_inWaitCond = true;
+            iterate(nodep->condp());
+        }
+        iterateAndNextNull(nodep->stmtsp());
         if (nodep->condp()->isZero()) {
             // Special case "wait(0)" we won't throw WAITCONST as user wrote
             // it that way with presumed intent - UVM does this.
@@ -859,6 +865,36 @@ class LinkParseVisitor final : public VNVisitor {
             newfl->warnOff(V3ErrorCode::WAITCONST, true);
             nodep->fileline(newfl);
         }
+    }
+    void visit(AstNodeAssign* nodep) override {
+        cleanFileline(nodep);
+        if (!m_inWaitCond) {
+            iterateChildren(nodep);
+            return;
+        }
+        nodep->v3error("Assignment operator not allowed in a wait statement condition "
+                       "(IEEE 1800-2023 11.3.6)\n"
+                       << nodep->warnMore()
+                       << "... Suggest move the assignment out of the wait condition");
+        AstConst* const newp = new AstConst{nodep->fileline(), AstConst::BitFalse{}};
+        nodep->replaceWith(new AstStmtExpr{nodep->fileline(), newp});
+        VL_DO_DANGLING(pushDeletep(nodep), nodep);
+    }
+    void visit(AstNodeUniop* nodep) override {
+        cleanFileline(nodep);
+        if (!m_inWaitCond
+            || !(VN_IS(nodep, PostInc) || VN_IS(nodep, PostDec) || VN_IS(nodep, PreInc)
+                 || VN_IS(nodep, PreDec))) {
+            iterateChildren(nodep);
+            return;
+        }
+        nodep->v3error(
+            "Pre/post increment/decrement operator not allowed in a wait statement condition "
+            "(IEEE 1800-2023 11.3.6)\n"
+            << nodep->warnMore()
+            << "... Suggest move the increment or decrement out of the wait condition");
+        nodep->replaceWith(new AstConst{nodep->fileline(), AstConst::BitFalse{}});
+        VL_DO_DANGLING(pushDeletep(nodep), nodep);
     }
     void visit(AstNodeModule* nodep) override {
         ++m_statModules;
@@ -929,8 +965,23 @@ class LinkParseVisitor final : public VNVisitor {
         m_procedurep = nodep;
         visitIterateNoValueMod(nodep);
     }
+    void visit(AstInitial* nodep) override {
+        const AstModule* const modp = VN_CAST(m_modp, Module);
+        nodep->inReactive(modp && modp->isProgram());
+        visit(static_cast<AstNodeProcedure*>(nodep));
+    }
     void visit(AstCover* nodep) override { visitIterateNoValueMod(nodep); }
     void visit(AstRestrict* nodep) override { visitIterateNoValueMod(nodep); }
+    void visit(AstPropSpec* nodep) override {
+        cleanFileline(nodep);
+        AstSClocked* const clockedp = VN_CAST(nodep->propp(), SClocked);
+        if (clockedp && !nodep->sensesp()) {
+            nodep->addSensesp(clockedp->sensesp()->unlinkFrBackWithNext());
+            clockedp->replaceWith(clockedp->exprp()->unlinkFrBack());
+            VL_DO_DANGLING(pushDeletep(clockedp), clockedp);
+        }
+        iterateChildren(nodep);
+    }
 
     void visit(AstGenBlock* nodep) override {
         V3Control::applyCoverageBlock(m_modp, nodep);
@@ -943,9 +994,20 @@ class LinkParseVisitor final : public VNVisitor {
         const bool nestedIf = nestedIfBegin(nodep);
         // It's not FOR(BEGIN(...)) but we earlier changed it to BEGIN(FOR(...))
         int assignGenBlkNum = -1;
-        if (nodep->genforp()) {
+        if (AstGenFor* const forp = nodep->genforp()) {
             ++m_genblkNum;
             if (nodep->name() == "") assignGenBlkNum = m_genblkNum;
+            // Each generate block of the loop has an implicit localparam with the name and type
+            // of the loop index (IEEE 1800-2023 27.4), V3UnrollGen gives it the index value
+            const AstNode* const indexp = VN_AS(forp->initsp(), Assign)->lhsp();
+            FileLine* const flp = new FileLine{indexp->fileline()};
+            flp->warnOff(V3ErrorCode::NEWERSTD, true);  // No value until unrolled
+            flp->warnOff(V3ErrorCode::UNUSEDPARAM, true);
+            AstVar* const paramp
+                = new AstVar{flp, VVarType::LPARAM, indexp->name(), VFlagChildDType{},
+                             new AstBasicDType{flp, VBasicDTypeKwd::INTEGER}};
+            paramp->declTyped(true);
+            forp->prependItemsp(paramp);
         } else if (nodep->name() == "" && (VN_IS(backp, GenCaseItem) || VN_IS(backp, GenIf))
                    && !nestedIf) {
             assignGenBlkNum = m_genblkAbove;
@@ -1063,6 +1125,11 @@ class LinkParseVisitor final : public VNVisitor {
         iterateChildren(nodep);
         if (VN_IS(nodep->lhsp(), ParseRef) && nodep->lhsp()->name() == "super"
             && VN_IS(nodep->rhsp(), New)) {
+            if (!m_ftaskp || m_ftaskp->name() != "new") {
+                nodep->rhsp()->v3error(
+                    "'super.new' only allowed in a class constructor (IEEE 1800-2023 8.15)");
+                return;
+            }
             // Look for other statements until hit function start
             AstNode* scanp = nodep;
             // Skip over the New's statement
@@ -1135,9 +1202,13 @@ class LinkParseVisitor final : public VNVisitor {
         cleanFileline(nodep);
         iterateChildren(nodep);
         AstAlways* const alwaysp = VN_CAST(nodep->backp(), Always);
-        if (alwaysp && alwaysp->keyword() == VAlwaysKwd::ALWAYS_COMB) {
-            alwaysp->v3error("Event control statements not legal under always_comb "
-                             "(IEEE 1800-2023 9.2.2.2.2)\n"
+        if (alwaysp
+            && (alwaysp->keyword() == VAlwaysKwd::ALWAYS_COMB
+                || alwaysp->keyword() == VAlwaysKwd::ALWAYS_LATCH)) {
+            const bool isLatch = alwaysp->keyword() == VAlwaysKwd::ALWAYS_LATCH;
+            alwaysp->v3error("Event control statements not legal under "
+                             << alwaysp->keyword().ascii() << " (IEEE 1800-2023 "
+                             << (isLatch ? "9.2.2.3" : "9.2.2.2.2") << ")\n"
                              << alwaysp->warnMore() << "... Suggest use a normal 'always'");
             VL_DO_DANGLING(nodep->unlinkFrBack()->deleteTree(), nodep);
         } else if (alwaysp && !alwaysp->sentreep()) {

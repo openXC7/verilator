@@ -208,6 +208,7 @@ class V3DfgPeephole final : public DfgVisitor {
     V3DfgCache m_cache{m_dfg};  // Vertex cache to avoid creating redundant vertices
     DfgVertex* m_vtxp = nullptr;  // Currently considered vertex
     std::vector<DfgVertex*> m_movedSinks;  // In replace(), the sinks moving to the replacement
+    std::vector<DfgVertexVar*> m_siblings;  // In visit(DfgVertexVar*), removable variable sinks
     size_t m_currentGeneration = 0;  // Current generation number
     size_t m_lastId = 0;  // Last unique vertex ID assigned
     // Scope for transient temporariy variables cerated in this pass. They should all be
@@ -1318,7 +1319,7 @@ class V3DfgPeephole final : public DfgVisitor {
         // Altered form of extended MSB
         if (DfgShiftR* const shiftrp = vtxp->cast<DfgShiftR>()) {
             if (DfgConst* const rConstp = shiftrp->rhsp()->cast<DfgConst>()) {
-                if (rConstp->toU32() == shiftrp->width() - 1) {
+                if (rConstp->hasValue(shiftrp->width() - 1)) {
                     return {shiftrp->lhsp(), shiftrp->width() - 1, 1};
                 }
             }
@@ -2835,7 +2836,7 @@ class V3DfgPeephole final : public DfgVisitor {
         }
 
         if (DfgConst* const rConstp = rhsp->cast<DfgConst>()) {
-            const uint32_t shiftAmount = rConstp->toU32();
+            const uint32_t shiftAmount = rConstp->toU32Sat();
 
             if (shiftAmount == 0) {
                 APPLYING(REMOVE_SHIFTL_ZERO) {
@@ -2852,7 +2853,7 @@ class V3DfgPeephole final : public DfgVisitor {
             }
 
             if (DfgConcat* const lConcatp = lhsp->cast<DfgConcat>()) {
-                if (!lConcatp->hasMultipleSinks()) {
+                if (shiftAmount < vtxp->width() && !lConcatp->hasMultipleSinks()) {
                     APPLYING(REPLACE_SHIFTL_CAT) {
                         DfgVertex* const lRhsp = lConcatp->rhsp();
                         DfgVertex* const lLhsp = lConcatp->lhsp();
@@ -2880,7 +2881,7 @@ class V3DfgPeephole final : public DfgVisitor {
             }
 
             if (DfgSel* const lSelp = lhsp->cast<DfgSel>()) {
-                if (!lSelp->hasMultipleSinks()) {
+                if (shiftAmount < vtxp->width() && !lSelp->hasMultipleSinks()) {
                     APPLYING(REPLACE_SHIFTL_SEL) {
                         const uint32_t nSelWidth = lSelp->width() - shiftAmount;
                         DfgVertex* const nSelp
@@ -2930,7 +2931,7 @@ class V3DfgPeephole final : public DfgVisitor {
         }
 
         if (DfgConst* const rConstp = rhsp->cast<DfgConst>()) {
-            const uint32_t shiftAmount = rConstp->toU32();
+            const uint32_t shiftAmount = rConstp->toU32Sat();
 
             if (shiftAmount == 0) {
                 APPLYING(REMOVE_SHIFTR_ZERO) {
@@ -2947,7 +2948,7 @@ class V3DfgPeephole final : public DfgVisitor {
             }
 
             if (DfgConcat* const lConcatp = lhsp->cast<DfgConcat>()) {
-                if (!lConcatp->hasMultipleSinks()) {
+                if (shiftAmount < vtxp->width() && !lConcatp->hasMultipleSinks()) {
                     APPLYING(REPLACE_SHIFTR_CAT) {
                         DfgVertex* const lRhsp = lConcatp->rhsp();
                         DfgVertex* const lLhsp = lConcatp->lhsp();
@@ -2975,7 +2976,7 @@ class V3DfgPeephole final : public DfgVisitor {
             }
 
             if (DfgSel* const lSelp = lhsp->cast<DfgSel>()) {
-                if (!lSelp->hasMultipleSinks()) {
+                if (shiftAmount < vtxp->width() && !lSelp->hasMultipleSinks()) {
                     APPLYING(REPLACE_SHIFTR_SEL) {
                         const uint32_t nSelWidth = lSelp->width() - shiftAmount;
                         DfgVertex* const nSelp
@@ -3388,24 +3389,32 @@ class V3DfgPeephole final : public DfgVisitor {
             }
         }
 
-        // Otherwise remove if there is only one sink that is not a removable variable
-        bool foundOne = false;
-        const bool keep = vtxp->srcp()->foreachSink([&](DfgVertex& sink) -> bool {
+        // Otherwise remove if there is only one sink that is not a removable variable.
+        // This depends only on the driver, so decide for all its removable variable sinks at once.
+        size_t nOther = 0;
+        bool onlyOther = true;  // All sinks seen so far are not removable variables
+        m_siblings.clear();
+        vtxp->srcp()->foreachSink([&](DfgVertex& sink) {
             // Ignore non-observable variable sinks. These can be eliminated.
-            if (const DfgVertexVar* const varp = sink.cast<DfgVertexVar>()) {
-                if (!varp->hasSinks() && !varp->isObserved()) return false;
+            if (DfgVertexVar* const varp = sink.cast<DfgVertexVar>()) {
+                if (!varp->hasSinks() && !varp->isObserved()) {
+                    if (!varp->defaultp()) m_siblings.push_back(varp);
+                    onlyOther = false;
+                    return false;
+                }
             }
-            // Keep if found more than one sink
-            if (foundOne) return true;
-            // Mark first sink found
-            foundOne = true;
-            return false;
+            ++nOther;
+            // Stop if the first two sinks are counted, so such visits are constant time; otherwise
+            // collect the whole batch so no member stays queued to rescan the driver
+            return onlyOther && nOther > 1;
         });
-        if (!keep) {
-            APPLYING(REMOVE_VAR) {
-                deleteVertex(vtxp);
-                return;
-            }
+        // Take all removable variable sinks off the work list; if a sink of the driver is later
+        // removed or replaced, the driver goes on the iter list and they are revisited.
+        for (DfgVertexVar* const varp : m_siblings) {
+            removeFromWorkList(varp);
+            if (nOther > 1) continue;
+            // Collected variables have no sinks, so deleting one cannot delete another
+            APPLYING(REMOVE_VAR) { deleteVertex(varp); }
         }
     }
 

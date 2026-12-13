@@ -2,17 +2,34 @@
 //
 // This file ONLY is placed under the Creative Commons Public Domain.
 // SPDX-FileCopyrightText: 2026 PlanV GmbH
+// SPDX-FileCopyrightText: 2026 Antmicro
 // SPDX-License-Identifier: CC0-1.0
 
 // verilog_format: off
 `define stop $stop
 `define checkd(gotv,expv) do if ((gotv) !== (expv)) begin $write("%%Error: %s:%0d:  got=%0d exp=%0d\n", `__FILE__,`__LINE__, (gotv), (expv)); `stop; end while(0);
 `define check_range(gotv,minv,maxv) do if ((gotv) < (minv) || (gotv) > (maxv)) begin $write("%%Error: %s:%0d:  got=%0d exp=%0d-%0d\n", `__FILE__,`__LINE__, (gotv), (minv), (maxv)); `stop; end while(0);
+`define check_rand(cl, field) \
+begin \
+   automatic longint prev_result; \
+   automatic int ok; \
+   automatic int randomize_result; \
+   randomize_result = cl.randomize(); \
+   `checkd(randomize_result, 1) \
+   prev_result = longint'(field); \
+   repeat(9) begin \
+      longint result; \
+      randomize_result = cl.randomize(); \
+      `checkd(randomize_result, 1) \
+      result = longint'(field); \
+      if (result != prev_result) ok = 1; \
+      prev_result = result; \
+   end \
+   `checkd(ok, 1) \
+end
 // verilog_format: on
 
-// Tests rand_mode() support for `static rand` class members per IEEE 1800-2023
-// Section 18.5.10 and Section 18.4. Static rand_mode state is shared across all
-// instances of a class.
+// IEEE 1800-2023 18.8: the rand_mode of a static random variable is shared across instances.
 
 class Simple;
   static rand int sx;
@@ -84,6 +101,51 @@ class DerivedS extends BaseS;
   constraint c2 {der_s > 0;}
 endclass
 
+class Owner;
+  rand Simple s = new;
+endclass
+
+// Static rand var of a rand member whose class is only randomized through the holders
+class ModeCfg;
+  static rand bit [3:0] g;
+  constraint c {g > 0;}
+endclass
+
+class ModeHolder;
+  rand ModeCfg s = new;
+endclass
+
+// The holder's own static rand var must not share rand_mode with the member's
+class ModeStaticHolder;
+  rand ModeCfg s = new;
+  static rand bit [3:0] k;
+endclass
+
+package array_choice_pkg;
+  bit use_left[] = '{1, 0};
+  let second(values) = values[1];
+endpackage
+
+class StaticLookup;
+  static rand bit [3:0] entries[2];
+  static rand bit [3:0] dyn_entries[];
+  static rand bit [3:0] queue_entries[$];
+  static rand bit [3:0] assoc_entries[int];
+  rand bit [3:0] selected, dyn_selected, queue_selected, assoc_selected;
+  rand bit [3:0] left[2], right[2];
+  bit use_left[] = '{0, 1};
+  int index;
+  constraint lookup {
+    entries[0] == 3;
+    selected == entries[index];
+    dyn_selected == dyn_entries[index];
+    queue_selected == queue_entries[index];
+    assoc_selected == assoc_entries[index];
+    array_choice_pkg::second(use_left[index] ? left : right) == 3;
+    array_choice_pkg::second(array_choice_pkg::use_left[index] ? left : right) == 9;
+  }
+endclass
+
 module t;
   Simple s1, s2;
   Derived d1, d2;
@@ -92,6 +154,7 @@ module t;
   DerivedS ds1, ds2;
   DerivedTwo dt1;
   StaticNoConstraint snc1;
+  Owner o1, o2;
   int saved_sx, saved_dy, rok;
   bit [3:0] saved_base_sx, saved_base_s, saved_der_s, saved_base2_b;
 
@@ -288,6 +351,115 @@ module t;
       };
       `checkd(rok, 1);
       `check_range(snc1.snc_d, 6, 12);
+    end
+
+    // ---- Test: static rand_mode is shared through nested class handles.
+    o1 = new;
+    o2 = new;
+    `checkd(o1.s.sx.rand_mode(), 1);
+    `checkd(o2.s.sx.rand_mode(), 1);
+    Simple::sx = 0;
+    rok = o1.randomize();
+    `checkd(rok, 1);
+    `check_range(Simple::sx, 1, 11);
+    `check_range(o1.s.dy, 101, 199);
+
+    `check_rand(o1, o1.s.sx);
+    `check_rand(o1, o1.s.dy);
+
+    o1.s.sx.rand_mode(0);
+    `checkd(o2.s.sx.rand_mode(), 0);
+    `checkd(s1.sx.rand_mode(), 0);
+    o1.s.dy.rand_mode(0);
+    `checkd(o2.s.dy.rand_mode(), 1);
+    saved_sx = Simple::sx;
+    saved_dy = o1.s.dy;
+    repeat (20) begin
+      rok = o1.randomize();
+      `checkd(rok, 1);
+      `checkd(o1.s.dy, saved_dy);
+      o2.s.dy = 0;
+      rok = o2.randomize();
+      `checkd(rok, 1);
+      `checkd(Simple::sx, saved_sx);
+      `check_range(o2.s.dy, 101, 199);
+    end
+
+    `check_rand(o2, o2.s.dy);
+    `checkd(Simple::sx, saved_sx);
+
+    o2.s.sx.rand_mode(1);
+    `checkd(o1.s.sx.rand_mode(), 1);
+    `checkd(s1.sx.rand_mode(), 1);
+    Simple::sx = 0;
+    rok = o1.randomize();
+    `checkd(rok, 1);
+    `check_range(Simple::sx, 1, 11);
+    `checkd(o1.s.dy, saved_dy);
+
+    `check_rand(o1, o1.s.sx);
+    `checkd(o1.s.dy, saved_dy);
+
+    // ---- Test: rand_mode of a static rand var of a rand member is honored by the holder
+    begin
+      automatic ModeHolder mh = new;
+      automatic ModeStaticHolder mk = new;
+      ModeCfg::g = 11;
+      mh.s.g.rand_mode(0);
+      repeat (20) begin
+        rok = mh.randomize();
+        `checkd(rok, 1);
+        `checkd(ModeCfg::g, 11);
+      end
+      mh.s.g.rand_mode(1);
+      ModeStaticHolder::k.rand_mode(0);
+      ModeCfg::g = 0;
+      ModeStaticHolder::k = 5;
+      repeat (20) begin
+        rok = mk.randomize();
+        `checkd(rok, 1);
+        `checkd(ModeCfg::g != 0, 1);
+        `checkd(ModeStaticHolder::k, 5);
+      end
+    end
+
+    begin : frozen_static_array
+      automatic StaticLookup lookup1 = new;
+      automatic StaticLookup lookup2 = new;
+      StaticLookup::entries = '{3, 9};
+      StaticLookup::dyn_entries = '{1, 2};
+      StaticLookup::queue_entries = '{4, 5};
+      StaticLookup::assoc_entries = '{0: 6, 1: 7};
+      lookup1.entries.rand_mode(0);
+      lookup1.dyn_entries.rand_mode(0);
+      lookup1.queue_entries.rand_mode(0);
+      lookup1.assoc_entries.rand_mode(0);
+      lookup2.index = 1;
+      rok = lookup2.randomize();
+      `checkd(rok, 1);
+      `checkd(lookup2.selected, 9);
+      `checkd(lookup2.dyn_selected, 2);
+      `checkd(lookup2.queue_selected, 5);
+      `checkd(lookup2.assoc_selected, 7);
+      `checkd(lookup2.left[1], 3);
+      `checkd(lookup2.right[1], 9);
+
+      StaticLookup::entries[0] = 4;
+      rok = lookup2.randomize();
+      `checkd(rok, 0);
+      `checkd(lookup1.entries[0], 4);
+      `checkd(lookup1.entries[1], 9);
+
+      lookup2.entries.rand_mode(1);
+      rok = lookup1.randomize();
+      `checkd(rok, 1);
+      `checkd(lookup1.selected, 3);
+      `checkd(lookup1.dyn_selected, 1);
+      `checkd(lookup1.queue_selected, 4);
+      `checkd(lookup1.assoc_selected, 6);
+      `checkd(lookup1.left[1], 9);
+      `checkd(lookup1.right[1], 3);
+      `checkd(lookup2.entries[0], 3);
     end
 
     $write("*-* All Finished *-*\n");

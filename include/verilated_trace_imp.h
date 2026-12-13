@@ -20,6 +20,9 @@
 // clang-format off
 
 #ifndef VL_CPPCHECK
+// Calling .h files must define before including this:
+//  VL_SUB_T as the sub-class e.g. VerilatedVcd
+//  VL_BUF_T as the buffer class e.g. VerilatedVcdBuffer
 #if !defined(VL_SUB_T) || !defined(VL_BUF_T)
 # error "This file should be included in trace format implementations"
 #endif
@@ -40,6 +43,25 @@ static_assert(__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__, "Tracing requires a lit
 
 //=============================================================================
 // Static utility functions
+
+// Return filename with each "$VERILATOR_FORMAT" replaced by the trace format name.
+static std::string expandFilename(const char* filenamep, const char* formatp) VL_PURE {
+    static constexpr const char* const FMT = "$VERILATOR_FORMAT";
+    std::string filename = filenamep;
+    size_t pos = 0;
+    while ((pos = filename.find(FMT, pos)) != std::string::npos) {
+        const size_t endPos = pos + std::strlen(FMT);
+        if (endPos < filename.size()
+            && (std::isalnum(static_cast<unsigned char>(filename[endPos]))
+                || filename[endPos] == '_')) {
+            pos = endPos;
+        } else {
+            filename.replace(pos, std::strlen(FMT), formatp);
+            pos += std::strlen(formatp);
+        }
+    }
+    return filename;
+}
 
 static double timescaleToDouble(const char* unitp) VL_PURE {
     char* endp = nullptr;
@@ -671,6 +693,22 @@ void VerilatedTrace<VL_SUB_T, VL_BUF_T>::dumpGroupDispatch(Buffer* bufp, const G
 }
 
 template <>
+void VerilatedTrace<VL_SUB_T, VL_BUF_T>::dumpX(Buffer* bufp) VL_MT_UNSAFE {
+    for (const std::pair<VlRtmdActSet, Group>& pair : m_groupVec) {
+        const Group& group = pair.second;
+        if (group.m_storage == StorageKind::DOUBLE || group.m_storage == StorageKind::EVENT) {
+            continue;  // Has no unknown value
+        }
+        for (const Whole& whole : group.m_wholes) {
+            bufp->emitX(whole.m_code, static_cast<int>(whole.m_bits));
+        }
+        for (const Slice& slice : group.m_slices) {
+            bufp->emitX(slice.m_code, static_cast<int>(slice.m_bits));
+        }
+    }
+}
+
+template <>
 template <bool T_Full>
 void VerilatedTrace<VL_SUB_T, VL_BUF_T>::dumpShard(Buffer* bufp, Shard& shard) VL_MT_UNSAFE {
     EData* const wideSlicep = shard.m_wideSlice.data();
@@ -740,6 +778,11 @@ void VerilatedTrace<VL_SUB_T, VL_BUF_T>::dump(uint64_t timeui) VL_MT_SAFE_EXCLUD
     m_timeLastDump = timeui;
     m_didSomeDump = true;
 
+    // $dumpoff and $dumpon take effect at the end of the time they were executed
+    const bool suspend = m_dumpOn && !m_dumpOnReq;
+    if (VL_UNLIKELY(!m_dumpOn && !m_dumpOnReq)) return;
+    m_dumpOn = m_dumpOnReq;
+
     Verilated::quiesce();
 
     // Call hook for format-specific behaviour
@@ -751,6 +794,15 @@ void VerilatedTrace<VL_SUB_T, VL_BUF_T>::dump(uint64_t timeui) VL_MT_SAFE_EXCLUD
 
     // Update time point
     emitTimeChange(timeui);
+
+    if (VL_UNLIKELY(suspend)) {
+        Buffer* const bufp = getTraceBuffer();
+        dumpX(bufp);
+        commitTraceBuffer(bufp);
+        // Resume with a full dump, as changes while suspended are not tracked
+        m_fullDump = true;
+        return;
+    }
 
     // Dump the described models
     const bool full = m_fullDump;

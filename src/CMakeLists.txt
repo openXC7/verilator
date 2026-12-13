@@ -42,6 +42,7 @@ set(HEADERS
     V3Active.h
     V3ActiveTop.h
     V3Assert.h
+    V3AssertElab.h
     V3AssertNfa.h
     V3AssertPre.h
     V3Ast.h
@@ -194,6 +195,7 @@ set(HEADERS
     V3SolverSmt.h
     V3Split.h
     V3StackCount.h
+    V3StaticPrefix.h
     V3Stats.h
     V3StdFuture.h
     V3String.h
@@ -231,6 +233,7 @@ set(COMMON_SOURCES
     V3Active.cpp
     V3ActiveTop.cpp
     V3Assert.cpp
+    V3AssertElab.cpp
     V3AssertNfa.cpp
     V3AssertPre.cpp
     V3Ast.cpp
@@ -384,11 +387,13 @@ set(COMMON_SOURCES
     V3SchedUtil.cpp
     V3SchedVirtIface.cpp
     V3Scope.cpp
+    V3SenExprBuilder.cpp
     V3Slice.cpp
     V3SolverBackend.cpp
     V3SolverSmt.cpp
     V3Split.cpp
     V3StackCount.cpp
+    V3StaticPrefix.cpp
     V3Stats.cpp
     V3StatsReport.cpp
     V3String.cpp

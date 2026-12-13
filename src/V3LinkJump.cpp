@@ -382,14 +382,11 @@ class LinkJumpVisitor final : public VNVisitor {
         // with calling `kill()` on each element of the queue.
         FileLine* const fl = nodep->fileline();
         AstFork* const targetp = VN_AS(nodep->targetp(), Fork);
-        if (m_ftaskp) {
-            if (!m_ftaskp->exists(
-                    [targetp](const AstNodeBlock* blockp) -> bool { return blockp == targetp; })) {
-                // Disabling a fork, which is within the same task, is not a problem
-                nodep->v3warn(E_UNSUPPORTED, "Unsupported: disabling fork from task / function");
-            }
+        // Functions cannot call the process::killQueue task.
+        if (m_ftaskp && m_ftaskp->verilogFunction()) {
+            nodep->v3warn(E_UNSUPPORTED, "Unsupported: disabling fork from function");
+            return;
         }
-
         AstVar* const processQueuep = getOrCreateForkDisableQueuep(targetp, fl);
         AstStmtExpr* const killStmtp = insertKillStmtp(nodep, processQueuep);
 
@@ -609,8 +606,10 @@ class LinkJumpVisitor final : public VNVisitor {
                 // A disable wrapper runs part of the enclosing process
                 const AstForkItem* const itemp = VN_CAST(abovep, ForkItem);
                 if (VN_IS(abovep, NodeProcedure) || (itemp && !itemp->disableWrapper())) {
-                    beginp->addStmtsp(new AstDisableTargetBody{
-                        beginp->fileline(), beginp->stmtsp()->unlinkFrBackWithNext()});
+                    // Relinked, as the body may be under iteration
+                    VNRelinker relinker;
+                    AstNodeStmt* const stmtsp = beginp->stmtsp()->unlinkFrBackWithNext(&relinker);
+                    relinker.relink(new AstDisableTargetBody{beginp->fileline(), stmtsp});
                 }
             }
             if (existsBlockAbove(beginp->name())) {

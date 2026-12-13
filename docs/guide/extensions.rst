@@ -47,14 +47,17 @@ or "`ifdef`"'s may break other tools.
 
 .. option:: `systemc_class_name
 
+   Deprecated, see :ref:`Deprecations`.
+
    Inside one of the :option:`\`systemc_... <\`systemc_header>` text
    blocks, replaced with the C++ class name generated for the given
    containing SystemVerilog class or module. Currently this is replaced
    blindly, ignoring quoting or other escapes; this behavior may change in
-   the future. This attribute is indented only to be used internally in
-   `verilated_std.sv`.
+   the future.
 
 .. option:: `systemc_ctor
+
+   Deprecated, see :ref:`Deprecations`.
 
    Take the remaining text up to the next :option:`\`verilog` or
    :option:`\`systemc_... <\`systemc_header>` mode switch and place it
@@ -64,6 +67,8 @@ or "`ifdef`"'s may break other tools.
 
 .. option:: `systemc_dtor
 
+   Deprecated, see :ref:`Deprecations`.
+
    Take the remaining text up to the next :option:`\`verilog` or
    :option:`\`systemc_... <\`systemc_header>` mode switch and place it
    verbatim into the C++ class destructor. Must be placed as a module or
@@ -72,6 +77,8 @@ or "`ifdef`"'s may break other tools.
 
 .. option:: `systemc_header
 
+   Deprecated, see :ref:`Deprecations`.
+
    Take the remaining text up to the next :option:`\`verilog` or
    :option:`\`systemc_... <\`systemc_header>` mode switch and place it
    verbatim into the output .h file's header. Must be placed as a module or
@@ -79,6 +86,8 @@ or "`ifdef`"'s may break other tools.
    pair. Despite the name of this macro, this also works in pure C++ code.
 
 .. option:: `systemc_header_post
+
+   Deprecated, see :ref:`Deprecations`.
 
    Take the remaining text up to the next :option:`\`verilog` or
    :option:`\`systemc_... <\`systemc_header>` mode switch and place it
@@ -89,6 +98,8 @@ or "`ifdef`"'s may break other tools.
 
 .. option:: `systemc_imp_header
 
+   Deprecated, see :ref:`Deprecations`.
+
    Take the remaining text up to the next :option:`\`verilog` or
    :option:`\`systemc_... <\`systemc_header>` mode switch and place it
    verbatim into the header of all files for this C++ class implementation.
@@ -97,6 +108,8 @@ or "`ifdef`"'s may break other tools.
    this also works in pure C++ code.
 
 .. option:: `systemc_implementation
+
+   Deprecated, see :ref:`Deprecations`.
 
    Take the remaining text up to the next :option:`\`verilog` or
    :option:`\`systemc_... <\`systemc_header>` mode switch and place it
@@ -111,6 +124,8 @@ or "`ifdef`"'s may break other tools.
    feature; writing an accessor may result in cleaner code.
 
 .. option:: `systemc_interface
+
+   Deprecated, see :ref:`Deprecations`.
 
    Take the remaining text up to the next :option:`\`verilog` or
    :option:`\`systemc_... <\`systemc_header>` mode switch and place it
@@ -238,6 +253,16 @@ or "`ifdef`"'s may break other tools.
    Returns the timeunit of the current module as an integer. This extension
    is experimental and may be removed without deprecation.
 
+.. option:: $VERILATOR_FORMAT
+
+   Within a trace filename, such as the argument to ``$dumpfile`` or to the
+   C++ trace ``open()`` method, each ``$VERILATOR_FORMAT`` is replaced with
+   ``fst``, ``saif`` or ``vcd``, matching the typical filename extension
+   for the trace format in use. For example,
+   ``$dumpfile("dump.$VERILATOR_FORMAT")`` creates the correct file
+   extension when the trace option changes between :vlopt:`--trace-fst` and
+   :vlopt:`--trace-vcd`.
+
 .. option:: //&32;coverage&32;off
 
    Same as :option:`/*verilator&32;coverage_off*/`, as other tools accept.
@@ -249,6 +274,32 @@ or "`ifdef`"'s may break other tools.
    Same as :option:`/*verilator&32;coverage_on*/`, as other tools accept.
    One word may come before ``coverage``, as for
    :option:`//&32;coverage&32;off`.
+
+.. option:: import&32;"DPI-C"&32;function, export&32;"DPI-C"&32;function
+
+   Per IEEE 1800-2023 35.5.5, the result of a DPI function is restricted to
+   small types, so it cannot be a 2-state vector wider than 32 bits, or a
+   4-state vector other than a single ``logic``. Verilator extends this,
+   and accepts such a result for imported and exported DPI functions with a
+   :option:`NONSTD` warning. The C function then returns void, and takes
+   the result as its first argument, like an output argument of the same
+   type. For example, this import:
+
+   .. code-block:: sv
+
+      module t;
+        /* verilator lint_off NONSTD */
+        import "DPI-C" function logic [99:0] wide(input logic [99:0] in);
+        /* verilator lint_on NONSTD */
+      endmodule
+
+   has this C prototype:
+
+   .. code-block:: C++
+
+      void wide(svLogicVecVal* result, const svLogicVecVal* in);
+
+   Other simulators may not accept such a function.
 
    .. t_dist_docs_style restart_sort
 

@@ -223,7 +223,7 @@ static string dtypeNameConst(const V3Number& num, const AstNodeDType* dtypep, bo
     }
     // Enumerations as the name of the item with the value
     if (const AstEnumDType* const enump = VN_CAST(dtypep, EnumDType)) {
-        for (const AstEnumItem* const itemp : enump->itemspList()) {
+        for (const AstEnumItem* const itemp : enump->originalOrThisDTypep()->itemspList()) {
             const AstConst* const constp = VN_CAST(itemp->valuep(), Const);
             if (constp && !constp->num().isAnyXZ() && value.isCaseEq(constp->num())) {
                 return dtypeNameIdent(itemp->name());
@@ -612,34 +612,35 @@ const char* AstAnd::widthMismatch() const VL_MT_STABLE {
     BROKEN_RTN(lhsp()->widthMin() != widthMin());
     return nullptr;
 }
+const char* AstArraySel::broken() const {
+    BROKEN_RTN(!VN_IS(fromp()->dtypep()->skipRefp(), UnpackArrayDType));
+    return nullptr;
+}
 AstAssertCtl::AstAssertCtl(FileLine* fl, VAssertCtlType ctlType, uint32_t assertType,
                            uint32_t directiveType, AstNodeExpr* levelp, AstNodeExpr* itemsp)
-    : ASTGEN_SUPER_AssertCtl(fl)
-    , m_ctlType{VAssertCtlType::_TO_BE_EVALUATED}
-    , m_assertTypes{VAssertType::INTERNAL}
-    , m_directiveTypes{VAssertDirectiveType::INTERNAL} {
-    this->controlTypep(new AstConst{fl, ctlType});
-    this->assertTypesp(new AstConst{fl, assertType});
-    this->directiveTypesp(new AstConst{fl, directiveType});
-    // Parser creates these but are unused, nuke them
-    if (levelp) VL_DO_DANGLING(levelp->deleteTree(), levelp);
-    if (itemsp) VL_DO_DANGLING(itemsp->deleteTree(), itemsp);
-}
+    : AstAssertCtl{fl,
+                   new AstConst{fl, ctlType},
+                   new AstConst{fl, assertType},
+                   new AstConst{fl, directiveType},
+                   levelp,
+                   itemsp} {}
 AstAssertCtl::AstAssertCtl(FileLine* fl, AstNodeExpr* controlTypep, AstNodeExpr* assertTypesp,
                            AstNodeExpr* directiveTypep, AstNodeExpr* levelp, AstNodeExpr* itemsp)
     : ASTGEN_SUPER_AssertCtl(fl)
     , m_ctlType{VAssertCtlType::_TO_BE_EVALUATED}
     , m_assertTypes{VAssertType::INTERNAL}
-    , m_directiveTypes{VAssertDirectiveType::INTERNAL} {
+    , m_directiveTypes{VAssertDirectiveType::INTERNAL}
+    , m_scoped{itemsp != nullptr} {
     this->controlTypep(controlTypep);
     this->assertTypesp(assertTypesp);
     this->directiveTypesp(directiveTypep);
-    // Parser creates these but are unused, nuke them
-    if (levelp) VL_DO_DANGLING(levelp->deleteTree(), levelp);
+    this->levelp(levelp);
+    // Parser creates this but is unused
     if (itemsp) VL_DO_DANGLING(itemsp->deleteTree(), itemsp);
 }
 void AstAssertCtl::dump(std::ostream& str) const {
     Super::dump(str);
+    if (scoped()) str << " [SCOPED]";
     if (ctlType() != VAssertCtlType::_TO_BE_EVALUATED) {
         str << " [" << ctlType().ascii() << "]";
         str << " [" << assertTypes().ascii() << "]";
@@ -652,6 +653,7 @@ void AstAssertCtl::dumpJson(std::ostream& str) const {
         dumpJsonStr(str, "assertTypes", assertTypes().ascii());
         dumpJsonStr(str, "directiveTypes", directiveTypes().ascii());
     }
+    dumpJsonBoolFuncIf(str, scoped);
     dumpJsonGen(str);
 }
 void AstAssignW::dump(std::ostream& str) const {
@@ -669,6 +671,10 @@ void AstAssocArrayDType::dumpSmall(std::ostream& str) const {
 }
 string AstAssocArrayDType::prettyDTypeName(bool full) const {
     return subDTypep()->prettyDTypeName(full) + "$[" + keyDTypep()->prettyDTypeName(full) + "]";
+}
+const char* AstAssocSel::broken() const {
+    BROKEN_RTN(!VN_IS(fromp()->dtypep()->skipRefp(), AssocArrayDType));
+    return nullptr;
 }
 void AstAttrOf::dump(std::ostream& str) const {
     Super::dump(str);
@@ -886,6 +892,7 @@ void AstCFunc::dump(std::ostream& str) const {
     if (isVirtual()) str << " [VIRT]";
     if (isCoroutine()) str << " [CORO]";
     if (needsVlProcess()) str << " [NPRC]";
+    if (isProcessKill()) str << " [PROCESSKILL]";
     if (entryPoint()) str << " [ENTRY]";
     if (noLife()) str << " [NOLIFE]";
     if (voidSelf()) str << " [VOIDSELF]";
@@ -911,6 +918,7 @@ void AstCFunc::dumpJson(std::ostream& str) const {
     dumpJsonBoolFuncIf(str, isVirtual);
     dumpJsonBoolFuncIf(str, isCoroutine);
     dumpJsonBoolFuncIf(str, needsVlProcess);
+    dumpJsonBoolFuncIf(str, isProcessKill);
     dumpJsonBoolFuncIf(str, noLife);
     dumpJsonBoolFuncIf(str, voidSelf);
     dumpJsonStr(str, "isConst", isConst().ascii());
@@ -949,16 +957,6 @@ void AstCMethodHard::dumpJson(std::ostream& str) const {
     dumpJsonGen(str);
 }
 bool AstCMethodHard::getPurity() {
-    if (method() == VCMethod::DYN_AT_WRITE_APPEND
-        || method() == VCMethod::DYN_AT_WRITE_APPEND_BACK) {
-        // Treat atWriteAppend as pure if the argument is a loop iterator
-        if (const AstNodeExpr* const argp = pinsp()) {
-            if (const AstVarRef* const varrefp = VN_CAST(argp, VarRef)) {
-                if (varrefp->varp()->isUsedLoopIdx()) return true;
-            }
-        }
-        return false;
-    }
     if (!method().isPure()) return false;
     if (!fromp()->isPure()) return false;
     for (AstNodeExpr* const argp : pinspList()) {
@@ -1171,6 +1169,9 @@ bool AstClass::isClassExtendedFrom(const AstClass* refClassp, const AstClass* ba
     if (refClassp == baseClassp) return true;
     if (!refClassp->extendsp()) return false;
     return isClassExtendedFrom(refClassp->extendsp()->classp(), baseClassp);
+}
+bool AstClass::isClassRelated(const AstClass* ap, const AstClass* bp) {
+    return isClassExtendedFrom(ap, bp) || isClassExtendedFrom(bp, ap);
 }
 AstClass* AstClassExtends::classOrNullp() const {
     const AstNodeDType* const dtp = dtypep() ? dtypep() : childDTypep();
@@ -1480,11 +1481,11 @@ const char* AstConsStruct::broken() const {
     BROKEN_RTN(memberp);
     return nullptr;
 }
-AstNodeExpr* AstConsStruct::memberValuep(const string& name) const {
+AstNodeExpr* AstConsStruct::memberValuep(const AstMemberDType* memberp) const {
     for (AstConsStructItem* const itemp : itemspList()) {
-        if (itemp->memberp()->name() == name) return itemp->valuep();
+        if (itemp->memberp() == memberp) return itemp->valuep();
     }
-    v3fatalSrc("Structure value without member '" << name << "'");
+    v3fatalSrc("Structure value without member '" << memberp->name() << "'");
     return nullptr;
 }
 void AstConsStructItem::dump(std::ostream& str) const {
@@ -1773,6 +1774,14 @@ void AstCvtArrayToArray::dumpJson(std::ostream& str) const {
     dumpJsonNumFunc(str, srcElementBits);
     dumpJsonGen(str);
 }
+void AstCvtArrayToPacked::dump(std::ostream& str) const {
+    Super::dump(str);
+    str << " packedWidth=" << packedWidth();
+}
+void AstCvtArrayToPacked::dumpJson(std::ostream& str) const {
+    dumpJsonNumFunc(str, packedWidth);
+    dumpJsonGen(str);
+}
 void AstDelay::dump(std::ostream& str) const {
     Super::dump(str);
     if (isCycleDelay()) str << " [CYCLE]";
@@ -1841,6 +1850,10 @@ void AstDynArrayDType::dumpSmall(std::ostream& str) const {
 string AstDynArrayDType::prettyDTypeName(bool full) const {
     return subDTypep()->prettyDTypeName(full) + "$[]";
 }
+const char* AstDynArraySel::broken() const {
+    BROKEN_RTN(!VN_IS(fromp()->dtypep()->skipRefp(), DynArrayDType));
+    return nullptr;
+}
 void AstElabDisplay::dump(std::ostream& str) const {
     Super::dump(str);
     str << " [" << displayType() << "]";
@@ -1861,6 +1874,9 @@ void AstEnumDType::dump(std::ostream& str) const {
     Super::dump(str);
     str << " enum";
     if (!m_typedefName.empty()) str << " typedefName=" << m_typedefName;
+    if (AstEnumDType* const enumDTypep = originalDTypep()) {
+        str << " originalDTypep=" << nodeAddr(enumDTypep);
+    }
 }
 void AstEnumDType::dumpJson(std::ostream& str) const {
     dumpJsonBoolIf(str, "enum", true);
@@ -1912,6 +1928,14 @@ AstNodeBiop* AstEqWild::newTyped(FileLine* fl, AstNodeExpr* lhsp, AstNodeExpr* r
     } else {
         return new AstEqWild{fl, lhsp, rhsp};
     }
+}
+void AstEventually::dump(std::ostream& str) const {
+    Super::dump(str);
+    if (isStrong()) str << " [STRONG]";
+}
+void AstEventually::dumpJson(std::ostream& str) const {
+    dumpJsonBoolFuncIf(str, isStrong);
+    dumpJsonGen(str);
 }
 AstExecGraph::AstExecGraph(FileLine* fl, const string& name, AstVarScope* trigVscp) VL_MT_DISABLED
     : ASTGEN_SUPER_ExecGraph(fl),
@@ -2082,6 +2106,14 @@ void AstImplication::dumpJson(std::ostream& str) const {
     dumpJsonBoolFuncIf(str, isOverlapped);
     dumpJsonBoolFuncIf(str, isFollowedBy);
 }
+void AstInitial::dump(std::ostream& str) const {
+    Super::dump(str);
+    if (inReactive()) str << " [REACTIVE]";
+}
+void AstInitial::dumpJson(std::ostream& str) const {
+    dumpJsonBoolFuncIf(str, inReactive);
+    Super::dumpJson(str);
+}
 AstNodeExpr* AstInsideRange::newAndFromInside(AstNodeExpr* exprp, AstNodeExpr* lhsp,
                                               AstNodeExpr* rhsp) {
     const bool lhsUnbounded = VN_IS(lhsp, Unbounded);
@@ -2223,6 +2255,7 @@ void AstMemberDType::dump(std::ostream& str) const {
     if (isConstrainedRand()) str << " [CSRAND]";
     if (rand().isRandomizable()) str << " [" << rand() << "]";
     if (lsb()) str << " lsb=" << lsb();
+    str << " index=" << index();
     if (name() != "") str << " name=" << name();
     if (tag() != "") str << " tag=" << tag();
 }
@@ -2230,6 +2263,7 @@ void AstMemberDType::dumpJson(std::ostream& str) const {
     dumpJsonBoolFuncIf(str, isConstrainedRand);
     if (rand().isRandomizable()) dumpJsonStr(str, "rand", rand().ascii());
     if (lsb() != 0) dumpJsonStr(str, "lsb", std::to_string(lsb()));
+    dumpJsonNumFunc(str, index);
     dumpJsonStrFunc(str, name);
     dumpJsonStrFunc(str, tag);
     dumpJsonGen(str);
@@ -2237,6 +2271,19 @@ void AstMemberDType::dumpJson(std::ostream& str) const {
 void AstMemberDType::dumpSmall(std::ostream& str) const {
     Super::dumpSmall(str);
     str << "member";
+}
+uint64_t AstMemberDType::firstGrain() const {
+    if (m_firstGrain == std::numeric_limits<uint64_t>::max()) {
+        UASSERT_OBJ(VN_IS(parentp(), StructDType), this, "Member of union has no first grain");
+        UASSERT_OBJ(!parentp()->packed(), this, "Member of packed struct has no first grain");
+        // Compute for all members at once
+        uint64_t grain = 0;
+        for (const AstMemberDType* const memberp : parentp()->memberspList()) {
+            memberp->m_firstGrain = grain;
+            grain += memberp->grains();
+        }
+    }
+    return m_firstGrain;
 }
 AstNodeUOrStructDType* AstMemberDType::getChildStructp() {
     AstNodeDType* subdtp = skipRefp();
@@ -2884,6 +2931,25 @@ const AstNodeDType* AstNodeDType::elemDTypep(bool skipRef) const {
     }
     return dtypep;
 }
+uint64_t AstNodeDType::grains() const {
+    if (!m_grains) {
+        const AstNodeDType* const dtypep = skipRefp();
+        if (dtypep != this) {
+            m_grains = dtypep->grains();
+        } else if (isIntegralOrPacked()) {
+            m_grains = std::max<uint64_t>(width(), 1);
+        } else if (const AstUnpackArrayDType* const adtypep = VN_CAST(this, UnpackArrayDType)) {
+            m_grains = adtypep->elementsConst() * adtypep->subDTypep()->grains();
+        } else if (const AstStructDType* const sdtypep = VN_CAST(this, StructDType)) {
+            for (const AstMemberDType* const memberp : sdtypep->memberspList()) {
+                m_grains += memberp->grains();
+            }
+        } else {
+            m_grains = 1;
+        }
+    }
+    return m_grains;
+}
 bool AstNodeDType::isDpiBitVec() const {
     const AstNodeDType* const dtypep = elemDTypep();
     if (VN_IS(dtypep, PackArrayDType)) {
@@ -2917,7 +2983,7 @@ bool AstNodeDType::isLiteralType() const VL_MT_STABLE {
 }
 bool AstNodeDType::isNonPackedArray() const {
     return VN_IS(this, UnpackArrayDType) || VN_IS(this, DynArrayDType) || VN_IS(this, QueueDType)
-           || VN_IS(this, AssocArrayDType);
+           || VN_IS(this, AssocArrayDType) || VN_IS(this, WildcardArrayDType);
 }
 bool AstNodeDType::isStreamableFixedAggregate() const {
     const AstNodeDType* const dtypep = skipRefp();
@@ -2987,6 +3053,15 @@ bool AstNodeDType::similarDType(const AstNodeDType* samep) const {
     if (nodep == samep) return true;
     if (nodep->type() != samep->type()) return false;
     return nodep->similarDTypeNode(samep);
+}
+const AstNodeDType* AstNodeDType::skipDerivedDTypep() const {
+    if (const AstEnumDType* const edtypep = VN_CAST(this, EnumDType)) {
+        return edtypep->originalOrThisDTypep();
+    }
+    if (const AstNodeUOrStructDType* const sdtypep = VN_CAST(this, NodeUOrStructDType)) {
+        return sdtypep->originalOrThisDTypep();
+    }
+    return this;
 }
 const AstNodeDType* AstNodeDType::skipRefIterp(bool skipConst, bool skipEnum,
                                                bool assertOn) const VL_MT_STABLE {
@@ -3129,17 +3204,11 @@ int AstNodeDType::widthStream() const {
 AstNode* AstNodeExpr::baseFromp(bool overMembers) {
     AstNode* nodep = this;
     while (nodep) {
-        if (VN_IS(nodep, ArraySel)) {
-            nodep = VN_AS(nodep, ArraySel)->fromp();
+        if (VN_IS(nodep, NodeSel)) {
+            nodep = VN_AS(nodep, NodeSel)->fromp();
             continue;
         } else if (VN_IS(nodep, Sel)) {
             nodep = VN_AS(nodep, Sel)->fromp();
-            continue;
-        } else if (VN_IS(nodep, AssocSel)) {
-            nodep = VN_AS(nodep, AssocSel)->fromp();
-            continue;
-        } else if (VN_IS(nodep, WildcardSel)) {
-            nodep = VN_AS(nodep, WildcardSel)->fromp();
             continue;
         } else if (VN_IS(nodep, CMethodHard)) {
             nodep = VN_AS(nodep, CMethodHard)->fromp();
@@ -3185,21 +3254,15 @@ const AstNodeExpr* AstNodeExpr::getVAccessTargetRecurse() const {
     if (const AstSel* const anodep = VN_CAST(this, Sel)) {
         return anodep->fromp()->getVAccessTargetRecurse();
     }
-    if (const AstArraySel* const anodep = VN_CAST(this, ArraySel)) {
+    if (const AstStructSel* const anodep = VN_CAST(this, StructSel)) {
         return anodep->fromp()->getVAccessTargetRecurse();
     }
-    if (const AstStructSel* const anodep = VN_CAST(this, StructSel)) {
+    if (const AstSliceSel* const anodep = VN_CAST(this, SliceSel)) {
         return anodep->fromp()->getVAccessTargetRecurse();
     }
     if (const AstConcat* const anodep = VN_CAST(this, Concat)) {
         // Enough to check only one side, as both must be same otherwise malformed
         return anodep->lhsp()->getVAccessTargetRecurse();
-    }
-    if (const AstCMethodHard* const anodep = VN_CAST(this, CMethodHard)) {
-        if (anodep->method().isDynElementAccess()) {
-            // Used for things like Queue/AssocArray/DynArray
-            return anodep->fromp()->getVAccessTargetRecurse();
-        }
     }
     return nullptr;  // nothing found
 }
@@ -3237,6 +3300,7 @@ const char* AstNodeFTask::broken() const {
 }
 void AstNodeFTask::dump(std::ostream& str) const {
     Super::dump(str);
+    if (forkTask()) str << " [FORKTASK]";
     if (classMethod()) str << " [METHOD]";
     if (dpiExport()) str << " [DPIX]";
     if (dpiImport()) str << " [DPII]";
@@ -3254,12 +3318,14 @@ void AstNodeFTask::dump(std::ostream& str) const {
     if (verilogTask()) str << " [VTASK]";
     if (verilogFunction()) str << " [VFUNC]";
     if (needsVlProcess()) str << " [NPRC]";
+    if (isProcessKill()) str << " [PROCESSKILL]";
     if (!ifacePortName().empty()) str << " ifp=" << ifacePortName();
     if (!lifetime().isNone()) str << " [" << lifetime().ascii() << "] ";
     if ((dpiImport() || dpiExport()) && cname() != name()) str << " [c=" << cname() << "]";
     if (baseOverride().isAny()) str << " [" << baseOverride().ascii() << "]";
 }
 void AstNodeFTask::dumpJson(std::ostream& str) const {
+    dumpJsonBoolFuncIf(str, forkTask);
     dumpJsonBoolIf(str, "method", classMethod());
     dumpJsonBoolFuncIf(str, dpiExport);
     dumpJsonBoolFuncIf(str, dpiImport);
@@ -3270,6 +3336,7 @@ void AstNodeFTask::dumpJson(std::ostream& str) const {
     dumpJsonBoolFuncIf(str, isVirtual);
     dumpJsonBoolFuncIf(str, keepAlive);
     dumpJsonBoolFuncIf(str, needsVlProcess);
+    dumpJsonBoolFuncIf(str, isProcessKill);
     dumpJsonBoolFuncIf(str, prototype);
     dumpJsonBoolFuncIf(str, recursive);
     dumpJsonBoolFuncIf(str, taskPublic);
@@ -3472,6 +3539,14 @@ bool AstNodeTriop::isPure() {
     if (!m_purity.isCached()) m_purity.set(getPurityRecurse());
     return m_purity.get();
 }
+const char* AstNodeUOrStructDType::broken() const {
+    int index = 0;
+    for (const AstMemberDType* const itemp : memberspList()) {
+        BROKEN_RTN(itemp->parentp() != this);
+        BROKEN_RTN(itemp->index() != index++);
+    }
+    return nullptr;
+}
 string AstNodeUOrStructDType::dpiName() const {
     // C has no scopes, so the name the typedef declaring it gives, without the scope
     return m_typedefName.substr(m_typedefName.find_last_of(".:") + 1);
@@ -3489,6 +3564,9 @@ void AstNodeUOrStructDType::dump(std::ostream& str) const {
     if (classOrPackagep()) str << " pkg=" << nodeAddr(classOrPackagep());
     if (subDTypep()) str << " refDTypep=" << nodeAddr(subDTypep());
     if (!m_typedefName.empty()) str << " typedefName=" << m_typedefName;
+    if (AstNodeUOrStructDType* const uOrStructDtypep = originalDTypep()) {
+        str << " originalDTypep=" << nodeAddr(uOrStructDtypep);
+    }
 }
 void AstNodeUOrStructDType::dumpJson(std::ostream& str) const {
     dumpJsonBoolFuncIf(str, packed);
@@ -3662,6 +3740,9 @@ void AstPin::dump(std::ostream& str) const {
     if (modVarp()) {
         str << " -> ";
         modVarp()->dump(str);
+    } else if (modPTypep()) {
+        str << " -> ";
+        modPTypep()->dump(str);
     } else {
         str << " ->UNLINKED";
     }
@@ -3718,10 +3799,12 @@ void AstPropSpec::dump(std::ostream& str) const {
     if (propStrength() != VPropStrength::DEFAULT) {
         str << " [" << VString::upcase(propStrength().ascii()) << "]";
     }
+    if (fromInstanceChain()) str << " [CHAIN]";
 }
 void AstPropSpec::dumpJson(std::ostream& str) const {
     if (propStrength() != VPropStrength::DEFAULT)
         dumpJsonStr(str, "strength", propStrength().ascii());
+    dumpJsonBoolFuncIf(str, fromInstanceChain);
     dumpJsonGen(str);
 }
 void AstPull::dump(std::ostream& str) const {
@@ -3740,6 +3823,18 @@ string AstQueueDType::prettyDTypeName(bool full) const {
     string str = subDTypep()->prettyDTypeName(full) + "$[$";
     if (boundConst()) str += ":" + cvtToStr(boundConst());
     return str + "]";
+}
+const char* AstQueueSel::broken() const {
+    BROKEN_RTN(!VN_IS(fromp()->dtypep()->skipRefp(), QueueDType));
+    return nullptr;
+}
+void AstQueueSel::dump(std::ostream& str) const {
+    Super::dump(str);
+    if (fromBack()) str << " [BACK]";
+}
+void AstQueueSel::dumpJson(std::ostream& str) const {
+    dumpJsonBoolFuncIf(str, fromBack);
+    dumpJsonGen(str);
 }
 void AstRSProdList::dump(std::ostream& str) const {
     Super::dump(str);
@@ -4127,6 +4222,13 @@ void AstSelBit::dump(std::ostream& str) const {
 void AstSelBit::dumpJson(std::ostream& str) const {
     dumpJsonStr(str, "access", access().ascii());
     dumpJsonGen(str);
+}
+const char* AstSenItem::broken() const {
+    // V3Width makes items on events ET_EVENT
+    if (v3Global.assertDTypesResolved() && sensp()) {
+        BROKEN_RTN(sensp()->isEvent() != (edgeType() == VEdgeType::ET_EVENT));
+    }
+    return nullptr;
 }
 void AstSenItem::dump(std::ostream& str) const {
     Super::dump(str);
@@ -4734,6 +4836,7 @@ void AstVar::dump(std::ostream& str) const {
     if (declDirection() != direction()) str << " dd=" << direction().ascii();
     if (constPoolEntry()) str << " [CONSTPOOL]";
     if (covergroupRefMember()) str << " [CGREF]";
+    if (isIndirect()) str << " [INDIRECT]";
     if (embeddedCovergroup()) str << " [EMBCG]";
     if (isSc()) str << " [SC]";
     if (isPrimaryIO()) str << (isInout() ? " [PIO]" : (isWritable() ? " [PO]" : " [PI]"));
@@ -4784,6 +4887,7 @@ void AstVar::dumpJson(std::ostream& str) const {
     dumpJsonStrFunc(str, verilogName);
     dumpJsonBoolFuncIf(str, constPoolEntry);
     dumpJsonBoolFuncIf(str, covergroupRefMember);
+    dumpJsonBoolFuncIf(str, isIndirect);
     dumpJsonBoolFuncIf(str, embeddedCovergroup);
     dumpJsonBoolFuncIf(str, isSc);
     dumpJsonBoolFuncIf(str, isPrimaryIO);
@@ -5103,6 +5207,7 @@ void AstVarXRef::dump(std::ostream& str) const {
     if (readOnlyModport()) str << " [ROMODPORT]";
     str << ".=" << dotted() << " ";
     if (inlinedDots() != "") str << " inline.=" << inlinedDots() << " - ";
+    if (!resolvedDotted().empty()) str << " resolved.=" << resolvedDotted() << " - ";
     if (varScopep()) {
         varScopep()->dump(str);
     } else if (varp()) {
@@ -5116,6 +5221,7 @@ void AstVarXRef::dumpJson(std::ostream& str) const {
     dumpJsonBoolFuncIf(str, readOnlyModport);
     dumpJsonStrFunc(str, dotted);
     dumpJsonStrFunc(str, inlinedDots);
+    dumpJsonStrFunc(str, resolvedDotted);
     dumpJsonGen(str);
 }
 void AstVoidDType::dumpSmall(std::ostream& str) const {
@@ -5141,6 +5247,10 @@ bool AstWildcardArrayDType::sameNode(const AstNode* samep) const {
 bool AstWildcardArrayDType::similarDTypeNode(const AstNodeDType* samep) const {
     const AstWildcardArrayDType* const asamep = VN_DBG_AS(samep, WildcardArrayDType);
     return asamep->subDTypep() && subDTypep()->similarDType(asamep->subDTypep());
+}
+const char* AstWildcardSel::broken() const {
+    BROKEN_RTN(!VN_IS(fromp()->dtypep()->skipRefp(), WildcardArrayDType));
+    return nullptr;
 }
 void AstWith::dump(std::ostream& str) const {
     Super::dump(str);

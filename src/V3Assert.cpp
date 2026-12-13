@@ -92,58 +92,6 @@ public:
     explicit DefaultDisablePropagateVisitor(AstNetlist* nodep) { iterate(nodep); }
 };
 
-// Lower a sequence used as an event control ('@seq', IEEE 1800-2023 9.4.2.4) into a
-// synthesized event fired by an internal 'cover sequence' on each end-of-match
-class SeqEventLowerVisitor final : public VNVisitor {
-    // STATE
-    AstNodeModule* m_modp = nullptr;  // Current module
-    V3UniqueNames m_names{"__VseqEvent"};  // Synthesized event names
-
-    // VISITORS
-    void visit(AstNodeModule* nodep) override {
-        VL_RESTORER(m_modp);
-        m_modp = nodep;
-        iterateChildren(nodep);
-    }
-    void visit(AstSenItem* nodep) override {
-        AstSchemaRef* const schemaRefp = VN_CAST(nodep->sensp(), SchemaRef);
-        if (schemaRefp && VN_IS(schemaRefp->schemap(), Sequence)) {
-            FileLine* const flp = nodep->fileline();
-            AstVar* const eventp = new AstVar{flp, VVarType::MODULETEMP, m_names.get(nodep),
-                                              m_modp->findBasicDType(VBasicDTypeKwd::EVENT)};
-            eventp->lifetime(VLifetime::STATIC_EXPLICIT);
-            m_modp->addStmtsp(eventp);
-            v3Global.setHasEvents();
-            schemaRefp->unlinkFrBack();
-            nodep->sensp(new AstVarRef{flp, eventp, VAccess::READ});
-            const bool automaticActual = schemaRefp->exists([](const AstNodeVarRef* refp) {
-                return refp->varp() && refp->varp()->lifetime().isAutomatic();
-            });
-            if (automaticActual) {
-                nodep->v3error("Arguments to a sequence used as an event control must be"
-                               " static (IEEE 1800-2023 9.4.2.4)");
-                VN_AS(schemaRefp->schemap(), Sequence)->isReferenced(false);
-                VL_DO_DANGLING(pushDeletep(schemaRefp), schemaRefp);
-                return;
-            }
-            AstFireEvent* const firep
-                = new AstFireEvent{flp, new AstVarRef{flp, eventp, VAccess::WRITE}, false};
-            AstCover* const coverp
-                = new AstCover{flp, new AstPropSpec{flp, nullptr, nullptr, schemaRefp}, firep,
-                               VAssertType::CONCURRENT};
-            coverp->isCoverSeq(true);
-            coverp->isSeqEvent(true);
-            m_modp->addStmtsp(new AstAlways{flp, VAlwaysKwd::ASSERT_COVER, nullptr, coverp});
-            return;
-        }
-        iterateChildren(nodep);
-    }
-    void visit(AstNode* nodep) override { iterateChildren(nodep); }
-
-public:
-    explicit SeqEventLowerVisitor(AstNetlist* nodep) { iterate(nodep); }
-};
-
 }  // namespace
 
 void V3AssertCommon::collectDefaultDisable(AstNetlist* nodep) {
@@ -151,16 +99,12 @@ void V3AssertCommon::collectDefaultDisable(AstNetlist* nodep) {
     { DefaultDisablePropagateVisitor{nodep}; }
 }
 
-void V3AssertCommon::lowerSequenceEvents(AstNetlist* nodep) {
-    { SeqEventLowerVisitor{nodep}; }
-    V3Global::dumpCheckGlobalTree("assertseqevent", 0, dumpTreeEitherLevel() >= 3);
-}
-
 string V3AssertCommon::assertCtlGetCall(const char* query, VAssertType type,
                                         VAssertDirectiveType directiveType) {
-    // Template arguments let the runtime build the type/directive mask at C++ compile time
-    return "vlSymsp->_vm_contextp__->assertCtlGet<"s + std::to_string(type) + ", "s
-           + std::to_string(directiveType) + ">(VerilatedAssertCtlQuery::"s + query + ")"s;
+    // Template arguments let the runtime build the type/directive mask at C++ compile time.
+    // Parenthesized, so the template comma cannot split an argument of an emitted macro.
+    return "(vlSymsp->_vm_contextp__->assertCtlGet<"s + std::to_string(type) + ", "s
+           + std::to_string(directiveType) + ">(VerilatedAssertCtlQuery::"s + query + "))"s;
 }
 
 bool V3AssertCommon::checkSvaValueLimit(AstNode* nodep, const AstConst* constp, const char* what) {
@@ -233,17 +177,23 @@ bool V3AssertCommon::refsSvaFormal(const AstNode* nodep) {
     });
 }
 
-void V3AssertCommon::checkSvaInstanceDelays(AstNode* nodep, AstNode* instp) {
-    // A delay still referencing a formal argument of an enclosing sequence or property is
-    // checked when that is instanced. Collect first, as checking edits the delays.
-    std::vector<AstDelay*> delayps;
-    nodep->foreach([&](AstDelay* delayp) {
-        if (!delayp->isCycleDelay() || refsSvaFormal(delayp->lhsp())) return;
-        if (delayp->rhsp() && refsSvaFormal(delayp->rhsp())) return;
-        delayps.push_back(delayp);
-    });
-    for (AstDelay* const delayp : delayps) checkSvaCycleDelay(delayp, instp);
-}
+// Key equality for the delayed value maps. AstNode::sameTree is not enough, as
+// AstVar::sameNode compares only names, and before V3Begin distinct variables in
+// different scopes (e.g. generate blocks) can have the same name.
+struct SameTreeAndVars final {
+    static std::vector<const AstVar*> varps(const AstNode& node) {
+        std::vector<const AstVar*> varps;
+        node.foreach([&](const AstVarRef* refp) { varps.push_back(refp->varp()); });
+        return varps;
+    }
+    template <typename T_Node>
+    bool operator()(VNRef<T_Node> ar, VNRef<T_Node> br) const {
+        return ar.get().sameTree(&br.get()) && varps(ar.get()) == varps(br.get());
+    }
+};
+template <typename T_Node, typename T_Value>
+using SameTreeAndVarsMap
+    = std::unordered_map<VNRef<T_Node>, T_Value, std::hash<VNRef<T_Node>>, SameTreeAndVars>;
 
 //######################################################################
 // AssertDeFutureVisitor
@@ -255,7 +205,8 @@ class AssertDeFutureVisitor final : public VNVisitor {
     AstNodeModule* const m_modp;  // Module future is underneath
     const AstFuture* m_futurep;  // First AstFuture found
     const unsigned m_pastNum;  // Prefix unique number for this module
-    std::map<AstVar*, AstVar*> m_delayedVars;  // Old to delayed variable mapping
+    // Reference to delayed variable mapping. Instances of one module reference the same AstVar
+    SameTreeAndVarsMap<AstNodeVarRef, AstVar*> m_delayedVars;
     // STATE - for current visit position (use VL_RESTORER)
     bool m_inFuture = false;  // Inside a future
     bool m_unsupported = false;  // Printed unsupported
@@ -285,7 +236,7 @@ class AssertDeFutureVisitor final : public VNVisitor {
             unsupported(nodep);
             return;
         }
-        auto it = m_delayedVars.find(nodep->varp());
+        auto it = m_delayedVars.find(*nodep);
         AstVar* outvarp;
         if (it == m_delayedVars.end()) {
             AstSenTree* const sentreep = m_futurep->sentreep();
@@ -293,9 +244,16 @@ class AssertDeFutureVisitor final : public VNVisitor {
                                                      sentreep->cloneTree(false), nullptr};
             m_modp->addStmtsp(alwaysp);
             outvarp = new AstVar{nodep->fileline(), VVarType::MODULETEMP,
-                                 "__Vnotfuture" + cvtToStr(m_pastNum) + "_" + nodep->name(),
+                                 "__Vnotfuture" + cvtToStr(m_pastNum) + "_"
+                                     + std::to_string(m_delayedVars.size()) + "_" + nodep->name(),
                                  nodep->dtypep()};
             m_modp->addStmtsp(outvarp);
+            // Until the first tick writes it, the delayed copy holds the variable's initial value
+            m_modp->addStmtsp(new AstInitialStatic{
+                nodep->fileline(),
+                new AstAssign{nodep->fileline(),
+                              new AstVarRef{nodep->fileline(), outvarp, VAccess::WRITE},
+                              nodep->cloneTree(false)}});
             AstVarRef* varRefAWritep = new AstVarRef{nodep->fileline(), outvarp, VAccess::WRITE};
             varRefAWritep->user1(true);
             AstNodeVarRef* varRefAReadp = nodep->cloneTree(false);
@@ -303,7 +261,7 @@ class AssertDeFutureVisitor final : public VNVisitor {
             AstNodeStmt* const assp
                 = new AstAssignDly{nodep->fileline(), varRefAWritep, varRefAReadp};
             alwaysp->addStmtsp(assp);
-            m_delayedVars.emplace(nodep->varp(), outvarp);
+            m_delayedVars.emplace(*nodep, outvarp);
         } else {
             outvarp = it->second;
         }
@@ -449,23 +407,6 @@ class AssertVisitor final : public VNVisitor {
     V3UniqueNames m_caseTempNames{"__VCase"};  // Unique names for case temporaries
     V3UniqueNames m_matchCountNames{"__VnfaRemainingMatchCount"};  // Match replay counter names
     V3UniqueNames m_obsNames{"__VassertObs"};  // Observed deferred assertion temp names
-    // Key equality for the delayed value maps. AstNode::sameTree is not enough, as
-    // AstVar::sameNode compares only names, and before V3Begin distinct variables in
-    // different scopes (e.g. generate blocks) can have the same name.
-    struct SameTreeAndVars final {
-        static std::vector<const AstVar*> varps(const AstNode& node) {
-            std::vector<const AstVar*> varps;
-            node.foreach([&](const AstVarRef* refp) { varps.push_back(refp->varp()); });
-            return varps;
-        }
-        template <typename T_Node>
-        bool operator()(VNRef<T_Node> ar, VNRef<T_Node> br) const {
-            return ar.get().sameTree(&br.get()) && varps(ar.get()) == varps(br.get());
-        }
-    };
-    template <typename T_Node, typename T_Value>
-    using SameTreeAndVarsMap
-        = std::unordered_map<VNRef<T_Node>, T_Value, std::hash<VNRef<T_Node>>, SameTreeAndVars>;
     // Maps from (expression, senTree) to the AstAlways that computes its delayed values.
     SameTreeAndVarsMap<AstNodeExpr, SameTreeAndVarsMap<AstSenTree, AstAlways*>>
         m_modExpr2Sen2DelayedAlwaysp;
@@ -481,16 +422,27 @@ class AssertVisitor final : public VNVisitor {
             = {"ASSERT_CTL_PASS_ON_NONVACUOUS", "ASSERT_CTL_PASS_ON_VACUOUS"};
         return queries[vacuous];
     }
+    static AstNodeExpr* assertCtlOnCond(FileLine* fl, VAssertType type,
+                                        VAssertDirectiveType directiveType) {
+        return new AstCExpr{fl, AstCExpr::Pure{},
+                            V3AssertCommon::assertCtlGetCall("ASSERT_CTL_ON", type, directiveType),
+                            1};
+    }
+    static AstNodeExpr* violationOnCond(FileLine* fl, VAssertType type) {
+        // Violation reports are enabled per assertion_type, sharing the ASSERT directive bit
+        // (IEEE 1800-2023 20.11). The INTERNAL type is only turned off globally.
+        if (type == VAssertType::INTERNAL) {
+            return new AstCExpr{fl, AstCExpr::Pure{}, "vlSymsp->_vm_contextp__->assertOn()", 1};
+        }
+        return assertCtlOnCond(fl, type, VAssertDirectiveType::ASSERT);
+    }
     static AstNodeExpr* assertOnCond(FileLine* fl, VAssertType type,
                                      VAssertDirectiveType directiveType) {
         // cppcheck-suppress missingReturn
         switch (directiveType) {
         case VAssertDirectiveType::INTRINSIC: return new AstConst{fl, AstConst::BitTrue{}};
         case VAssertDirectiveType::VIOLATION_CASE: {
-            if (v3Global.opt.assertCase()) {
-                return new AstCExpr{fl, AstCExpr::Pure{}, "vlSymsp->_vm_contextp__->assertOn()",
-                                    1};
-            }
+            if (v3Global.opt.assertCase()) return violationOnCond(fl, type);
             // If assertions are off, have constant propagation rip them out later
             // This allows syntax errors and such to be detected normally.
             return new AstConst{fl, AstConst::BitFalse{}};
@@ -498,15 +450,14 @@ class AssertVisitor final : public VNVisitor {
         case VAssertDirectiveType::ASSERT:
         case VAssertDirectiveType::COVER:
         case VAssertDirectiveType::ASSUME: {
-            if (v3Global.opt.assertOn()) {
-                return new AstCExpr{
-                    fl, AstCExpr::Pure{},
-                    V3AssertCommon::assertCtlGetCall("ASSERT_CTL_ON", type, directiveType), 1};
-            }
+            if (v3Global.opt.assertOn()) return assertCtlOnCond(fl, type, directiveType);
+            return new AstConst{fl, AstConst::BitFalse{}};
+        }
+        case VAssertDirectiveType::VIOLATION_IF: {
+            if (v3Global.opt.assertOn()) return violationOnCond(fl, type);
             return new AstConst{fl, AstConst::BitFalse{}};
         }
         case VAssertDirectiveType::INTERNAL:
-        case VAssertDirectiveType::VIOLATION_IF:
         case VAssertDirectiveType::RESTRICT: {
             if (v3Global.opt.assertOn()) {
                 return new AstCExpr{fl, AstCExpr::Pure{}, "vlSymsp->_vm_contextp__->assertOn()",
@@ -989,7 +940,9 @@ class AssertVisitor final : public VNVisitor {
         }
         if (m_beginp && nodep->name() == "") nodep->name(m_beginp->name());
 
-        { AssertDeFutureVisitor{nodep->propp(), m_modp, m_modPastNum++}; }
+        // Only a concurrent assertion has a property or sequence expression, so visit(AstFuture)
+        // rejects future value functions in immediate assertions and $cast (IEEE 1800-2023 16.9.4)
+        if (!nodep->immediate()) AssertDeFutureVisitor{nodep->propp(), m_modp, m_modPastNum++};
 
         iterateAndNextNull(nodep->sentreep());
         if (AstAssert* const assertp = VN_CAST(nodep, Assert)) {
@@ -1328,6 +1281,7 @@ class AssertVisitor final : public VNVisitor {
                 varp->lifetime(VLifetime::AUTOMATIC_EXPLICIT);
                 m_ftaskp->prependDeclsp(varp);
             } else {
+                varp->lifetime(VLifetime::STATIC_EXPLICIT);
                 m_modp->prependStmtsp(varp);
             }
             VIsCached::clearCacheTree();
@@ -1561,6 +1515,33 @@ class AssertVisitor final : public VNVisitor {
         }
     }
 
+    // Give a $strobe/$monitor that is under a function/task its own module-level copies of the
+    // function's variables. The display is moved out of the function, and the variables of an
+    // inlined function do not exist there. Returns the statements that update the copies.
+    AstNodeStmt* shadowFuncLocals(AstDisplay* nodep, const string& prefix) {
+        AstNodeStmt* assignsp = nullptr;
+        AstNode* const exprsp = nodep->fmtp()->exprsp();
+        if (!exprsp) return nullptr;
+        FileLine* const fl = nodep->fileline();
+        std::unordered_map<AstVar*, AstVar*> shadowps;  // Function variable -> module copy
+        exprsp->foreachAndNext([&](AstVarRef* refp) {
+            AstVar* const varp = refp->varp();
+            if (!varp->isFuncLocal()) return;
+            AstVar*& shadowpr = shadowps[varp];
+            if (!shadowpr) {
+                shadowpr = new AstVar{fl, VVarType::MODULETEMP, prefix + "_" + varp->name(),
+                                      varp->dtypep()};
+                m_modp->addStmtsp(shadowpr);
+                AstAssign* const copyp
+                    = new AstAssign{fl, new AstVarRef{fl, shadowpr, VAccess::WRITE},
+                                    new AstVarRef{fl, varp, VAccess::READ}};
+                assignsp = AstNode::addNextNull(assignsp, copyp);
+            }
+            refp->varp(shadowpr);
+        });
+        return assignsp;
+    }
+
     //========== Statements
     void visit(AstDisplay* nodep) override {
         iterateChildren(nodep);
@@ -1578,18 +1559,21 @@ class AssertVisitor final : public VNVisitor {
             FileLine* const fl = nodep->fileline();
 
             const auto monNum = ++m_monitorNum;
+            AstNodeStmt* const copiesp = shadowFuncLocals(nodep, "__Vmonitor" + cvtToStr(monNum));
             // Where $monitor was we do "__VmonitorNum = N; __VmonitorPending = '1;", so it is
             // displayed when invoked
             AstAssign* const newsetp = new AstAssign{
                 fl, newMonitorNumVarRefp(nodep, VAccess::WRITE), new AstConst{fl, monNum}};
             newsetp->addNext(newMonitorPendingSetp(nodep));
-            nodep->replaceWith(newsetp);
+            nodep->replaceWith(AstNode::addNextNull(copiesp, newsetp));
             // Add "always @(args) if (__VmonitorNum == N) __VmonitorPending = '1;"
             AstSenItem* monSenItemsp = nullptr;
             if (AstNode* const monExprsp = nodep->fmtp()->exprsp()) {
-                monExprsp->foreachAndNext([&](AstVarRef* varrefp) {
+                monExprsp->foreachAndNext([&](AstNodeVarRef* varrefp) {
+                    const VEdgeType edgeType
+                        = varrefp->isEvent() ? VEdgeType::ET_EVENT : VEdgeType::ET_CHANGED;
                     AstSenItem* const senItemp
-                        = new AstSenItem{fl, VEdgeType::ET_CHANGED,
+                        = new AstSenItem{fl, edgeType,
                                          // Clone so get VarRef or VarXRef as needed
                                          varrefp->cloneTree(false)};
                     monSenItemsp = AstNode::addNextNull(monSenItemsp, senItemp);
@@ -1628,10 +1612,11 @@ class AssertVisitor final : public VNVisitor {
                 = new AstVar{fl, VVarType::MODULETEMP, "__Vstrobe" + cvtToStr(m_modStrobeNum++),
                              nodep->findBitDType()};
             m_modp->addStmtsp(varp);
+            AstNodeStmt* const copiesp = shadowFuncLocals(nodep, varp->name());
             // Where $strobe was we do "__Vstrobe = '1;"
             AstAssign* const newsetp = new AstAssign{fl, new AstVarRef{fl, varp, VAccess::WRITE},
                                                      new AstConst{fl, AstConst::BitTrue{}}};
-            nodep->replaceWith(newsetp);
+            nodep->replaceWith(AstNode::addNextNull(copiesp, newsetp));
             // Add "always_comb if (__Vstrobe) begin $display(...); __Vstrobe = '0; end"
             AstNodeStmt* const stmtsp = nodep;
             AstIf* const ifp = new AstIf{fl, new AstVarRef{fl, varp, VAccess::READ}, stmtsp};
@@ -1708,13 +1693,25 @@ class AssertVisitor final : public VNVisitor {
     void visit(AstAssertCtl* nodep) override {
         iterateChildren(nodep);
 
-        bool assertTypeConst = true;
+        AstNodeExpr* const levelp
+            = nodep->levelp() ? V3Const::constifyEdit(nodep->levelp()) : nullptr;
+        if (levelp && !levelp->isZero()) {
+            if (!VN_IS(levelp, Const)) {
+                levelp->v3warn(E_UNSUPPORTED,
+                               "Unsupported: assertion control level did not fold to a constant");
+            } else {
+                levelp->v3warn(E_UNSUPPORTED,
+                               "Unsupported: assertion control level other than zero");
+            }
+        }
+        if (nodep->scoped()) {
+            nodep->v3warn(E_UNSUPPORTED, "Unsupported: scoped assertion control");
+        }
+
         if (!nodep->assertTypesp()) {
             nodep->assertTypes(VAssertType{ALL_ASSERT_TYPES});
         } else if (const AstConst* const assertTypesp = VN_CAST(nodep->assertTypesp(), Const)) {
             nodep->assertTypes(VAssertType{assertTypesp->toSInt()});
-        } else {
-            assertTypeConst = false;
         }
 
         bool controlTypeConst = false;
@@ -1732,14 +1729,6 @@ class AssertVisitor final : public VNVisitor {
             VL_DO_DANGLING(pushDeletep(nodep), nodep);
             return;
         }
-        if (assertTypeConst && nodep->assertTypes() != ALL_ASSERT_TYPES
-            && nodep->assertTypes().containsAny(VAssertType::UNIQUE | VAssertType::UNIQUE0
-                                                | VAssertType::PRIORITY)) {
-            nodep->v3warn(E_UNSUPPORTED, "Unsupported: assert control assertion_type");
-            VL_DO_DANGLING(pushDeletep(nodep->unlinkFrBack()), nodep);
-            return;
-        }
-
         bool directiveTypeConst = true;
         if (!nodep->directiveTypesp()) {
             nodep->directiveTypes(VAssertDirectiveType::ASSERT | VAssertDirectiveType::ASSUME

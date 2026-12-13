@@ -224,4 +224,26 @@ module sub;
   assert property (p_local_init);
   assert property (p_local_init);
 
+  // An actual of a formal the body does not use is not a use, as the instance is inlined
+  logic arg_unused = 0;
+  sequence s_unused_formal(x, y);
+    x ##1 x;
+  endsequence
+  assert property (@(posedge prop_clk) s_unused_formal(1'b1, arg_unused));
+
+  // Only the second instance's signal is read, so the note names the first instance
+  sub_param ep (.d(8'd1));
+  sub_param #(.P(1)) rc (.d(8'd1));
+  initial if (rc.copy != 8'd2) $stop;
+
+endmodule
+
+module sub_param #(
+    parameter int P = 0
+) (
+    input logic [7:0] d
+);
+
+  wire [7:0] copy = d + 8'(P);
+
 endmodule

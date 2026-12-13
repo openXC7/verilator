@@ -12,10 +12,6 @@ module t (
 
   bit a = 0, b = 0, c = 0, d = 0, e = 0;
 
-  property p_nested;
-    a ##1 b;
-  endproperty
-
   sequence s_nested; a ##1 b; endsequence
 
   function automatic bit fbool();
@@ -36,9 +32,6 @@ module t (
 
   // A body the builder rejects wins over the property if/case message
   assert property (@(posedge clk) if (a) ((b ##1 c)[*2]) else d) $display("pass");
-
-  // A named property instance nested in a composite is rejected, not dropped
-  assert property (@(posedge clk) p_nested or e);
 
   // A named sequence instance is inlined, not rejected
   assert property (@(posedge clk) s_nested or e);
@@ -69,5 +62,15 @@ module t (
   assert property (@(posedge clk) a |-> (1 ##[1:258] b) ##1 c);
   assert property (@(posedge clk)
       a |-> ##[1:2] (a | b | c | d | e) ##1 (a | b | c | d | e));
+
+  // A ranged repetition in a procedural assertion that takes the block's clock
+  always @(posedge clk) assert property (a |-> b[*1:2]);
+  always @(posedge clk) assert property (b[+]);
+  always @(posedge clk) assert property (a |-> b[->1:2]);
+  always @(posedge clk) assert property (b[->1:2] |-> c);
+  // Likewise a ranged repetition in a clocked assertion
+  assert property (@(posedge clk) a |-> (b[*1:2] iff c));
+  // A goto repetition with no clocking event
+  assert property (a |-> b[->2]);
 
 endmodule

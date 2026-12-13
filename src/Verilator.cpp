@@ -19,6 +19,7 @@
 #include "V3Active.h"
 #include "V3ActiveTop.h"
 #include "V3Assert.h"
+#include "V3AssertElab.h"
 #include "V3AssertNfa.h"
 #include "V3AssertPre.h"
 #include "V3Ast.h"
@@ -210,6 +211,7 @@ static void process() {
         // Fix any remaining cross-interface refs created during V3Width::widthParamsEdit
         // that weren't captured earlier. Must run before V3Dead deletes template modules.
         V3LinkDotIfaceCapture::finalizeIfaceCapture();
+        V3Param::checkTemplateIsolation(v3Global.rootp());
 
         // Remove any modules that were parameterized and are no longer referenced.
         V3Dead::deadifyModules(v3Global.rootp());
@@ -229,6 +231,11 @@ static void process() {
         // Calculate and check widths, edit tree to TRUNC/EXTRACT any width mismatches
         V3Width::width(v3Global.rootp());
 
+        V3Error::abortIfErrors();
+
+        // Inline property and sequence instances before widths are committed.
+        V3AssertElab::assertElabAll(v3Global.rootp());
+        // V3Undriven would report what a rejected instance or sequence event control leaves
         V3Error::abortIfErrors();
 
         // Commit to the widths we've chosen; Make widthMin==width
@@ -289,7 +296,6 @@ static void process() {
         // Assertion insertion
         //    After we've added block coverage, but before other nasty transforms
         V3AssertCommon::collectDefaultDisable(v3Global.rootp());
-        V3AssertCommon::lowerSequenceEvents(v3Global.rootp());
         V3AssertNfa::assertNfaAll(v3Global.rootp());
         // V3AssertProp removed: NFA subsumes multi-cycle property lowering.
         // Unsupported constructs fall through to V3AssertPre.
@@ -524,8 +530,8 @@ static void process() {
         // --MODULE OPTIMIZATIONS--------------
 
         if (!v3Global.opt.serializeOnly()) {
-            // Outline parts of large coroutines.  Must be before Localize.
-            if (!v3Global.opt.lintOnly() && v3Global.opt.outputSplitCFuncs()) {
+            // Outline parts of large functions.  Must be before Localize.
+            if (!v3Global.opt.lintOnly() && v3Global.opt.fOutline()) {
                 V3Outline::outlineAll(v3Global.rootp());
             }
 
@@ -688,7 +694,10 @@ static void process() {
 
     // Output DPI protected library files
     if (!v3Global.opt.libCreate().empty()) {
-        if (v3Global.rootp()->delaySchedulerp()) {
+        if (v3Global.usesReactiveTiming()) {
+            // Program threads are held by the delay scheduler
+            v3warn(E_UNSUPPORTED, "Unsupported: --lib-create with --timing and program blocks");
+        } else if (v3Global.rootp()->delaySchedulerp()) {
             v3warn(E_UNSUPPORTED, "Unsupported: --lib-create with --timing and delays");
         }
         V3ProtectLib::protect();

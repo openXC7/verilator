@@ -280,7 +280,7 @@ void VerilatedSaif::open(const char* filename) VL_MT_SAFE_EXCLUDES(m_mutex) {
     if (isOpen()) return;
 
     m_startTime = currentTime();
-    m_filename = filename;  // "" is ok, as someone may overload open
+    m_filename = expandFilename(filename, "saif");  // "" is ok, as someone may overload open
     m_filep = ::open(m_filename.c_str(),
                      O_CREAT | O_WRONLY | O_TRUNC | O_LARGEFILE | O_NONBLOCK | O_CLOEXEC, 0666);
     m_isOpen = true;
@@ -573,4 +573,9 @@ void VerilatedSaifBuffer::emitWData(const uint32_t code, WDataInP newval, const 
 VL_ATTR_ALWINLINE
 void VerilatedSaifBuffer::emitDouble(const uint32_t code, const double newval) {
     // NOP
+}
+
+VL_ATTR_ALWINLINE
+void VerilatedSaifBuffer::emitX(const uint32_t code, const int bits) {
+    // NOP, activity is not accumulated between $dumpoff and $dumpon
 }

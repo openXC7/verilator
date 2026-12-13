@@ -960,6 +960,7 @@ lubc
 lvalue
 lvalues
 lxt
+macOS
 macromodule
 makefile
 makefiles
@@ -1266,6 +1267,7 @@ unoptflat
 unoptimizable
 unparenthesized
 unroller
+unrounded
 unsatisfiable
 unselected
 unsized

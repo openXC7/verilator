@@ -34,6 +34,7 @@
 #include <cmath>
 #include <cstdint>
 #include <functional>
+#include <limits>
 #include <map>
 #include <set>
 #include <type_traits>
@@ -677,6 +678,8 @@ public:
     static string nameNoArray(const string& namein);  // Name with any array index removed
     static string prettyName(const string& namein) VL_PURE;  // Name for printing out to the user
     static string vpiName(const string& namein);  // Name for vpi access
+    // Name for emitting as Verilog, escaped if needed (IEEE 1800-2023 5.6.1)
+    static string verilogIdent(const string& namein);
     static string prettyNameQ(const string& namein) {  // Quoted pretty name (for errors)
         return "'"s + prettyName(namein) + "'";
     }
@@ -684,6 +687,7 @@ public:
     static string encodeName(const string& namein);
     static string encodeNumber(int64_t num);  // Encode number into internal C representation
     string prettyName() const { return prettyName(name()); }
+    string verilogIdent() const { return verilogIdent(name()); }
     // Name for messages to the user, by default prettyName(), but friendlier for some nodes,
     // such as a specialized class, whose name() is internal
     virtual string prettyNameMsg() const { return prettyName(); }
@@ -983,8 +987,8 @@ public:
     AstNode* cloneTreePure(bool cloneNextLink) { return cloneTree(cloneNextLink, true); }
     bool gateTree() { return gateTreeIter(); }  // Is tree isGateOptimizable?
     inline bool sameTree(const AstNode* node2p) const;  // Does tree of this == node2p?
-    // Does tree of this == node2p?, not allowing non-isGateOptimizable
-    inline bool sameGateTree(const AstNode* node2p) const;
+    // Does tree of node1p == node2p?, nullptr ok, not allowing non-isGateOptimizable
+    static bool sameGateTree(const AstNode* node1p, const AstNode* node2p);
     void deleteTree();  // Always deletes the next link
     void checkTree() const VL_MT_STABLE {
         if (v3Global.opt.debugCheck()) checkTreeIter(backp());
@@ -1478,6 +1482,7 @@ void AstNode::foreachImpl(ConstCorrectAstNode<T_Arg>* nodep, const T_Callable& f
 
     // Visit given node, enqueue children for traversal
     const auto visit = [&](Node* currp) {
+        V3Global::opCountInc();
         // Type test this node
         if (AstNode::privateTypeTest<T_Arg_NonConst>(currp)) {
             // Call the client function
@@ -1562,6 +1567,7 @@ bool AstNode::predicateImpl(ConstCorrectAstNode<T_Arg>* nodep, const T_Callable&
 
     // Visit given node, enqueue children for traversal, return true if result determined.
     const auto visit = [&](Node* currp) {
+        V3Global::opCountInc();
         // Type test this node
         if (AstNode::privateTypeTest<T_Arg_NonConst>(currp)) {
             // Call the client function

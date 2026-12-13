@@ -489,6 +489,7 @@ private:
     bool m_fCaseTree;    // main switch: -fno-case-tree: case tree conversion
     bool m_fCoalesce;    // main switch: -fno-coalesce: coalesce copied variables
     bool m_fCombine;     // main switch: -fno-combine: common icode packing
+    bool m_fCombineIndirect;  // main switch: -fno-combine-indirect: combine via indirect variables
     bool m_fConst;       // main switch: -fno-const: constant folding
     bool m_fConstBeforeDfg = true;  // main switch: -fno-const-before-dfg for testing only!
     bool m_fConstBitOpTree;  // main switch: -fno-const-bit-op-tree constant bit op tree
@@ -519,6 +520,7 @@ private:
     bool m_fLocalize;    // main switch: -fno-localize: convert temps to local variables
     bool m_fMergeCond;   // main switch: -fno-merge-cond: merge conditionals
     bool m_fMergeCondMotion = true; // main switch: -fno-merge-cond-motion: perform code motion
+    bool m_fOutline = true;  // main switch: -fno-outline: outline parts of large functions
     bool m_fReloop;      // main switch: -fno-reloop: reform loops
     bool m_fReorder;     // main switch: -fno-reorder: reorder assignments in blocks
     bool m_fSlice = true;  // main switch: -fno-slice: array assignment slicing
@@ -892,6 +894,7 @@ public:
     bool fCaseTree() const { return m_fCaseTree; }
     bool fCoalesce() const { return m_fCoalesce; }
     bool fCombine() const { return m_fCombine; }
+    bool fCombineIndirect() const { return m_fCombineIndirect; }
     bool fConst() const { return m_fConst; }
     bool fConstBeforeDfg() const { return m_fConstBeforeDfg; }
     bool fConstBitOpTree() const { return m_fConstBitOpTree; }
@@ -926,6 +929,7 @@ public:
     bool fLocalize() const { return m_fLocalize; }
     bool fMergeCond() const { return m_fMergeCond; }
     bool fMergeCondMotion() const { return m_fMergeCondMotion; }
+    bool fOutline() const { return m_fOutline; }
     bool fReloop() const { return m_fReloop; }
     bool fReorder() const { return m_fReorder; }
     bool fSlice() const { return m_fSlice; }
@@ -936,6 +940,7 @@ public:
     bool fTable() const { return m_fTable; }
     bool fTaskifyAll() const { return m_fTaskifyAll; }
 
+    std::vector<std::string> traceFormatsU() const VL_MT_SAFE;
     std::vector<std::string> traceSourceBases() const VL_MT_SAFE;
 
     bool hierarchical() const { return m_hierarchical; }

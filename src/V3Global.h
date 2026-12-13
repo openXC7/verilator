@@ -31,6 +31,7 @@
 #include "V3Mutex.h"
 #include "V3Options.h"
 
+#include <atomic>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -106,6 +107,7 @@ class V3Global final {
     bool m_hasTable = false;  // Desgin has the UDP Table.
     bool m_hasVirtIfaces = false;  // Design uses virtual interfaces
     bool m_usesProbDist = false;  // Uses $dist_*
+    bool m_usesReactiveTiming = false;  // Design has suspendable processes in the Reactive region
     bool m_usesStdPackage = false;  // Design uses the std package
     bool m_usesSuspendableExports = false;  // Design uses timing constructs in suspendable exports
                                             // (implies m_usesTiming)
@@ -120,6 +122,8 @@ class V3Global final {
     bool m_useRandomizeMethods = false;  // Need to define randomize() class methods
     bool m_hasPrintedObjects = false;  // Design has format args printed with to_string()
     uint64_t m_currentHierBlockCost = 0;  // Total cost of this hier block, used for scheduling
+
+    static std::atomic<uint64_t> s_opCount;  // Pseudo-instruction/operation count
 
     // Memory address to short string mapping (for debug)
     std::unordered_map<const void*, std::string>
@@ -191,6 +195,8 @@ public:
     void setHasVirtIfaces() { m_hasVirtIfaces = true; }
     bool usesProbDist() const { return m_usesProbDist; }
     void setUsesProbDist() { m_usesProbDist = true; }
+    bool usesReactiveTiming() const { return m_usesReactiveTiming; }
+    void setUsesReactiveTiming() { m_usesReactiveTiming = true; }
     bool usesStdPackage() const { return m_usesStdPackage; }
     void setUsesStdPackage() { m_usesStdPackage = true; }
     bool usesSuspendableExports() const { return m_usesSuspendableExports; }
@@ -230,6 +236,16 @@ public:
     static std::vector<std::string> verilatedCppFiles();
     uint64_t currentHierBlockCost() const { return m_currentHierBlockCost; }
     void currentHierBlockCost(uint64_t cost) { m_currentHierBlockCost = cost; }
+
+    // Under debug, the number of accept() or visit() or other accesses.
+    // Roughly correlates to instruction count to detect O(n^2) iteration problems;
+    // ideally use instruction counters but are not available on all platforms/VMs.
+    static uint64_t opCount() { return s_opCount; }  // 0 if not debug
+    VL_ATTR_ALWINLINE static void opCountInc(uint64_t inc = 1) VL_MT_SAFE {
+#ifdef VL_DEBUG
+        s_opCount.fetch_add(inc, std::memory_order_relaxed);
+#endif
+    }
 };
 
 extern V3Global v3Global;

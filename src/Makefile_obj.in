@@ -272,6 +272,7 @@ RAW_OBJS_PCH_ASTNOMT = \
   V3Active.o \
   V3ActiveTop.o \
   V3Assert.o \
+  V3AssertElab.o \
   V3AssertNfa.o \
   V3AssertPre.o \
   V3Begin.o \
@@ -386,11 +387,13 @@ RAW_OBJS_PCH_ASTNOMT = \
   V3SchedUtil.o \
   V3SchedVirtIface.o \
   V3Scope.o \
+  V3SenExprBuilder.o \
   V3Slice.o \
   V3SolverBackend.o \
   V3SolverSmt.o \
   V3Split.o \
   V3StackCount.o \
+  V3StaticPrefix.o \
   V3Subst.o \
   V3Table.o \
   V3Task.o \

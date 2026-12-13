@@ -727,7 +727,7 @@ class TraceDriver final : public DfgVisitor {
     void visit(DfgShiftRS* vtxp) override {
         DfgVertex* const lhsp = vtxp->lhsp();
         if (const DfgConst* const rConstp = vtxp->rhsp()->cast<DfgConst>()) {
-            const uint32_t shiftAmnt = rConstp->toU32();
+            const uint32_t shiftAmnt = rConstp->toU32Sat();
             // Width of lower half of result
             const uint32_t lowerWidth = shiftAmnt > vtxp->width() ? 0 : vtxp->width() - shiftAmnt;
             // If the traced bits are wholly in the input
@@ -736,8 +736,10 @@ class TraceDriver final : public DfgVisitor {
             }
             // If the traced bits are wholly in the extension
             if (m_lsb >= lowerWidth) {
+                const uint32_t signBit = lhsp->width() - 1;
+                if (m_msb == m_lsb) RETURN_RESULT_TAIL(lhsp, signBit, signBit);
                 DfgExtendS* const resp = make<DfgExtendS>(vtxp, m_msb - m_lsb + 1);
-                resp->srcp(trace(lhsp, lhsp->width() - 1, lhsp->width() - 1));
+                resp->srcp(trace(lhsp, signBit, signBit));
                 RETURN_RESULT(resp);
             }
             // The traced bits span both sides
@@ -759,7 +761,7 @@ class TraceDriver final : public DfgVisitor {
     void visit(DfgShiftR* vtxp) override {
         DfgVertex* const lhsp = vtxp->lhsp();
         if (const DfgConst* const rConstp = vtxp->rhsp()->cast<DfgConst>()) {
-            const uint32_t shiftAmnt = rConstp->toU32();
+            const uint32_t shiftAmnt = rConstp->toU32Sat();
             // Width of lower half of result
             const uint32_t lowerWidth = shiftAmnt > vtxp->width() ? 0 : vtxp->width() - shiftAmnt;
             // If the traced bits are wholly in the input
@@ -787,7 +789,7 @@ class TraceDriver final : public DfgVisitor {
     void visit(DfgShiftL* vtxp) override {
         DfgVertex* const lhsp = vtxp->lhsp();
         if (const DfgConst* const rConstp = vtxp->rhsp()->cast<DfgConst>()) {
-            const uint32_t shiftAmnt = rConstp->toU32();
+            const uint32_t shiftAmnt = rConstp->toU32Sat();
             // Width of lower half of result
             const uint32_t lowerWidth = shiftAmnt > vtxp->width() ? vtxp->width() : shiftAmnt;
             // If the traced bits are wholly in the input
@@ -1231,18 +1233,10 @@ class IndependentBits final : public DfgVisitor {
     void visit(DfgShiftRS* vtxp) override {
         DfgVertex* const rhsp = vtxp->rhsp();
         DfgVertex* const lhsp = vtxp->lhsp();
-        const uint32_t width = vtxp->width();
 
         // Constant shift can be computed precisely
         if (DfgConst* const rConstp = rhsp->cast<DfgConst>()) {
-            const uint32_t shiftAmount = rConstp->toU32();
-            if (shiftAmount >= width) {
-                if (MASK(lhsp).num().bitIs1(width - 1)) { MASK(vtxp).setOnes(); }
-            } else {
-                V3Number& m = MASK(vtxp).num();
-                m.opShiftRS(MASK(lhsp).num(), rConstp->num(), width);
-                m.opSetRange(width - shiftAmount, shiftAmount, '1');
-            }
+            MASK(vtxp).num().opShiftRS(MASK(lhsp).num(), rConstp->num(), vtxp->width());
             return;
         }
 
@@ -1263,7 +1257,7 @@ class IndependentBits final : public DfgVisitor {
 
         // Constant shift can be computed precisely
         if (DfgConst* const rConstp = rhsp->cast<DfgConst>()) {
-            const uint32_t shiftAmount = rConstp->toU32();
+            const uint32_t shiftAmount = rConstp->toU32Sat();
             if (shiftAmount >= width) {
                 MASK(vtxp).setOnes();
             } else {
@@ -1291,7 +1285,7 @@ class IndependentBits final : public DfgVisitor {
 
         // Constant shift can be computed precisely
         if (DfgConst* const rConstp = rhsp->cast<DfgConst>()) {
-            const uint32_t shiftAmount = rConstp->toU32();
+            const uint32_t shiftAmount = rConstp->toU32Sat();
             if (shiftAmount >= width) {
                 MASK(vtxp).setOnes();
             } else {

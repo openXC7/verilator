@@ -135,10 +135,13 @@ class UnknownVisitor final : public VNVisitor {
                 VL_DO_DANGLING(pushDeletep(prepCopyp), prepCopyp);
                 // Start from the default value (IEEE 1800-2023 7.4.6), not what an earlier
                 // execution left, as an inout argument reads it, and push_back() extends it
-                elseStmtp = AstNode::addNext<AstNodeStmt, AstNodeStmt>(
-                    new AstAssign{fl, new AstVarRef{fl, varp, VAccess::WRITE},
-                                  new AstCReset{fl, varp, false}},
-                    elseStmtp);
+                // An event has no value to reset
+                if (!varp->isEvent()) {
+                    elseStmtp = AstNode::addNext<AstNodeStmt, AstNodeStmt>(
+                        new AstAssign{fl, new AstVarRef{fl, varp, VAccess::WRITE},
+                                      new AstCReset{fl, varp, false}},
+                        elseStmtp);
+                }
             }
             AstIf* const newp = new AstIf{fl, condp, origStmtp, elseStmtp};
             replaceHandle.relink(newp);
@@ -433,11 +436,12 @@ class UnknownVisitor final : public VNVisitor {
             AstNodeExpr* condp
                 = V3Const::constifyEdit(new AstGte{nodep->fileline(), maxmsbConstp, lsbp});
             if (!lvalue) {
-                // SEL(...) -> COND(LTE(bit<=maxmsb), ARRAYSEL(...), {width{1'bx}})
+                // SEL(...) -> COND(LTE(bit<=maxmsb), SEL(...), {width{1'bx}}), or zeros if 2-state
                 VNRelinker replaceHandle;
                 nodep->unlinkFrBack(&replaceHandle);
-                V3Number xnum{nodep, nodep->width()};
-                xnum.setAllBitsX();
+                // Out-of-range read is x for a 4-state value, else 0 (IEEE 1800-2023 11.5.1)
+                V3Number xnum{nodep, nodep->width()};  // Zero
+                if (nodep->dtypep()->isFourstate()) xnum.setAllBitsX();
                 AstNodeExpr* const xexprp = new AstConst{nodep->fileline(), xnum};
                 AstNodeExpr* const newp = [&]() -> AstNodeExpr* {
                     if (condp->isZero()) {
@@ -577,29 +581,37 @@ const std::string UnknownVisitor::s_xrandPrefix = "__Vxrand";
 // Known visitor
 
 class KnownVisitor final : public VNVisitor {
-    static AstNodeDType* basicToTwostate(AstNodeDType* const dtypep) {
-        if (AstBasicDType* const basicp = VN_CAST(dtypep, BasicDType)) {
+    static AstNodeDType* dtypepToTwostate(AstNodeDType* const dtypep) {
+        if (AstEnumDType* const edtypep = VN_CAST(dtypep, EnumDType)) {
+            if (AstEnumDType* const resultp = edtypep->originalDTypep()) return resultp;
+        } else if (AstNodeUOrStructDType* const sdtypep = VN_CAST(dtypep, NodeUOrStructDType)) {
+            if (AstNodeUOrStructDType* const resultp = sdtypep->originalDTypep()) return resultp;
+        } else if (AstBasicDType* const basicp = VN_CAST(dtypep, BasicDType)) {
             if (basicp->isIntegralOrPacked()) return basicp->findStatesCounterpart(false);
         }
         return nullptr;
     }
-    static void setTwostateIfBasic(AstNode* const nodep) {
-        if (AstNodeDType* const dtypep = basicToTwostate(nodep->dtypep())) nodep->dtypep(dtypep);
+    static void setTwostateIfAble(AstNode* const nodep) {
+        if (AstNodeDType* const dtypep = dtypepToTwostate(nodep->dtypep())) {
+            nodep->dtypep(dtypep);
+        }
     }
     template <typename T>
     static void subDTypeUpdate(T* const nodep) {
-        if (AstNodeDType* const dtypep = basicToTwostate(nodep->subDTypep())) {
+        if (AstNodeDType* const dtypep = dtypepToTwostate(nodep->subDTypep())) {
             nodep->refDTypep(dtypep);
         }
     }
 
+    // VISITORS
+    // DTypes visitors
     void visit(AstNodeArrayDType* const nodep) override {
         subDTypeUpdate(nodep);
         iterateChildren(nodep);
     }
     void visit(AstAssocArrayDType* const nodep) override {
         subDTypeUpdate(nodep);
-        if (AstNodeDType* const dtypep = basicToTwostate(nodep->keyDTypep())) {
+        if (AstNodeDType* const dtypep = dtypepToTwostate(nodep->keyDTypep())) {
             nodep->keyDTypep(dtypep);
         }
     }
@@ -612,7 +624,7 @@ class KnownVisitor final : public VNVisitor {
     void visit(AstDynArrayDType* const nodep) override { subDTypeUpdate(nodep); }
     void visit(AstUnsizedArrayDType* const nodep) override { subDTypeUpdate(nodep); }
     void visit(AstSampleQueueDType* const nodep) override {
-        if (AstNodeDType* const dtypep = basicToTwostate(nodep->subDTypep())) {
+        if (AstNodeDType* const dtypep = dtypepToTwostate(nodep->subDTypep())) {
             nodep->refDTypep(dtypep);
             nodep->dtypep(dtypep);
         }
@@ -631,28 +643,30 @@ class KnownVisitor final : public VNVisitor {
     }
     void visit(AstMemberDType* const nodep) override {
         iterateChildren(nodep);
-        if (AstNodeDType* const dtypep = basicToTwostate(nodep->subDTypep())) {
+        if (AstNodeDType* const dtypep = dtypepToTwostate(nodep->subDTypep())) {
             nodep->refDTypep(dtypep);
             nodep->dtypep(dtypep);
         } else {
-            setTwostateIfBasic(nodep);
+            setTwostateIfAble(nodep);
         }
     }
     void visit(AstRefDType* const nodep) override {
         if (AstNodeDType* const dtypep = nodep->refDTypep()) {
-            if (AstNodeDType* const newp = basicToTwostate(dtypep)) nodep->refDTypep(newp);
+            if (AstNodeDType* const newp = dtypepToTwostate(dtypep)) nodep->refDTypep(newp);
         }
         nodep->dtypep(nodep->subDTypep());
     }
-    void visit(AstParamTypeDType* const nodep) override { setTwostateIfBasic(nodep); }
-    void visit(AstTypedef* const nodep) override { setTwostateIfBasic(nodep); }
+    void visit(AstParamTypeDType* const nodep) override { setTwostateIfAble(nodep); }
+    void visit(AstTypedef* const nodep) override { setTwostateIfAble(nodep); }
+
+    // Other visitors
     void visit(AstVar* const nodep) override {
         iterateChildren(nodep);
-        setTwostateIfBasic(nodep);
+        setTwostateIfAble(nodep);
     }
     void visit(AstNodeExpr* const nodep) override {
         iterateChildren(nodep);
-        setTwostateIfBasic(nodep);
+        setTwostateIfAble(nodep);
     }
     void visit(AstNodeAssign* const nodep) override {
         iterateChildren(nodep);
