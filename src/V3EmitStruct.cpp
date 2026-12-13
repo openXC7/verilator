@@ -3762,7 +3762,9 @@ private:
         bool exact = true;
     };
     static constexpr int AFFINE_BITS = 40;  // the widest modulus, and constants, kept
-    static long long affineTop(int width) { return (1LL << std::min(width, AFFINE_BITS)) - 1; }
+    static long long affineTop(int width) {
+        return (1LL << (width < AFFINE_BITS ? width : AFFINE_BITS)) - 1;
+    }
     // `a` as the value of an expression `width` wide
     static Affine affineAt(Affine a, int width) {
         const long long top = affineTop(width);
