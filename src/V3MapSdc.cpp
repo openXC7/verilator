@@ -277,8 +277,8 @@ bool V3MapSdcRead(const std::string& filename, V3MapSdcConstraints& out, std::st
         for (const std::string& w : skipped) s += (s.empty() ? "" : ", ") + w;
         out.warnings.push_back(filename + ": skipped non-timing commands: " + s);
     }
-    // A statement libsdcparse cannot read (a Vivado object query it does not know, such as -filter or
-    // -of_objects) is reported and left out, and the file read again without it; the timing
+    // A statement libsdcparse cannot read (a Vivado object query it does not know, such as -filter
+    // or -of_objects) is reported and left out, and the file read again without it; the timing
     // statements it does read are kept.  Each pass drops one statement, so this ends.
     std::string lines = text;
     const size_t nClocks = out.clocks.size(), nIos = out.ios.size(), nPaths = out.paths.size();
