@@ -4359,9 +4359,9 @@ private:
     // goes into the netlist.
     void sweepUnread() {
         static const std::set<std::string> plain
-            = {"LUT1",     "LUT2",     "LUT3",     "LUT4",    "LUT5",   "LUT6",   "FDRE",
-               "FDSE",     "FDCE",     "FDPE",     "FDRE_1",  "FDSE_1", "FDCE_1", "FDPE_1",
-               "LDCE",     "LDPE",     "MUXF7",    "MUXF8",   "CARRY4", "MUXCY",  "XORCY",
+            = {"LUT1",     "LUT2",     "LUT3",     "LUT4",     "LUT5",     "LUT6",   "FDRE",
+               "FDSE",     "FDCE",     "FDPE",     "FDRE_1",   "FDSE_1",   "FDCE_1", "FDPE_1",
+               "LDCE",     "LDPE",     "MUXF7",    "MUXF8",    "CARRY4",   "MUXCY",  "XORCY",
                "RAM32X1S", "RAM32X1D", "RAM64X1S", "RAM64X1D", "RAM256X1S"};
         std::vector<bool> live(m_pending.size(), v3Global.opt.mapOnlyKeepUnread());
         std::unordered_map<std::string, size_t> driver;  // net -> cell
@@ -7288,8 +7288,7 @@ private:
         // (a synchronous memory read where it is written comes as a 1w1r
         // whose two address ports are the same nets)
         const bool weConst0 = weBit == "\"0\"";
-        const bool oneAddr
-            = sp || (reads.size() == 1 && (weConst0 || reads[0].first == waddr));
+        const bool oneAddr = sp || (reads.size() == 1 && (weConst0 || reads[0].first == waddr));
         const bool wide = oneAddr && depth > 64;
         const int blkW = wide ? 8 : 6;  // address bits within a cell
         const int blkWords = 1 << blkW;
@@ -7303,9 +7302,9 @@ private:
         // writes each byte under its own enable
         std::map<std::pair<size_t, int>, std::string> blockWeMemo;
         const auto blockWe = [&](int b, int d) -> std::string {
-            const size_t lane = pins.weBytes.empty()
-                                    ? 0
-                                    : std::min(static_cast<size_t>(b / 8), pins.weBytes.size() - 1);
+            const size_t lane = pins.weBytes.empty() ? 0
+                                                     : std::min(static_cast<size_t>(b / 8),
+                                                                pins.weBytes.size() - 1);
             const auto key = std::make_pair(lane, d);
             const auto it = blockWeMemo.find(key);
             if (it != blockWeMemo.end()) return it->second;
