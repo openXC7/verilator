@@ -1542,6 +1542,17 @@ Summary:
    UG473), halving the output mux, instead of as independent blocks whose
    outputs are multiplexed.  Off by default.
 
+.. option:: --map-only-bram-threshold <words>
+
+   With :vlopt:`--map-only-output`, the deepest synchronous-read memory
+   built as distributed RAM, with its read registers in flip-flops, rather
+   than block RAM; a deeper memory takes RAMB36E1 tiles.  A memory read and
+   written at one address, or never written (a ROM), is RAM256X1S above 64
+   words, otherwise RAM64X1D; an initial image goes into their INIT, where
+   a tool that replaces block RAM contents in a placed design does not
+   reach it.  The default, 512, keeps small buffers out of the block RAM
+   columns; 0 puts every synchronous-read memory in block RAM.
+
 .. option:: --map-only-dsp-cascade
 
    With :vlopt:`--map-only-output`, a multiply that needs more than one

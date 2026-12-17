@@ -314,6 +314,7 @@ private:
     int m_mapOnlyPartitionMin = 1000;  // main switch: --map-only-partition-min
     bool m_mapOnlyBramCascade = false;  // main switch: --map-only-bram-cascade
     bool m_mapOnlyBramX2X4 = false;  // main switch: --map-only-bram-x2-x4
+    int m_mapOnlyBramThreshold = 512;  // main switch: --map-only-bram-threshold <words>
     bool m_mapOnlyDspCascade = false;  // main switch: --map-only-dsp-cascade
     int m_mapOnlyRetime = 0;  // main switch: --map-only-retime <rounds>
     bool m_mapOnlyRetimeKeep = false;  // main switch: --map-only-retime-keep
@@ -797,6 +798,7 @@ public:
     int mapOnlyPartitionMin() const { return m_mapOnlyPartitionMin; }
     bool mapOnlyBramCascade() const { return m_mapOnlyBramCascade; }
     bool mapOnlyBramX2X4() const { return m_mapOnlyBramX2X4; }
+    int mapOnlyBramThreshold() const { return m_mapOnlyBramThreshold; }
     bool mapOnlyDspCascade() const { return m_mapOnlyDspCascade; }
     int mapOnlyRetime() const { return m_mapOnlyRetime; }
     bool mapOnlyRetimeKeep() const { return m_mapOnlyRetimeKeep; }

@@ -1673,6 +1673,8 @@ void V3Options::parseOptsList(FileLine* fl, const string& optdir, int argc,
     DECL_OPTION("-map-only-keep-temps", OnOff, &m_mapOnlyKeepTemps);
     DECL_OPTION("-map-only-bram-cascade", OnOff, &m_mapOnlyBramCascade);
     DECL_OPTION("-map-only-bram-x2-x4", OnOff, &m_mapOnlyBramX2X4);
+    DECL_OPTION("-map-only-bram-threshold", CbVal,
+                [this](const char* valp) { m_mapOnlyBramThreshold = std::atoi(valp); });
     DECL_OPTION("-map-only-dsp-cascade", OnOff, &m_mapOnlyDspCascade);
     DECL_OPTION("-map-only-retime-keep", OnOff, &m_mapOnlyRetimeKeep);
     DECL_OPTION("-map-only-retime-backward", OnOff, &m_mapOnlyRetimeBackward);

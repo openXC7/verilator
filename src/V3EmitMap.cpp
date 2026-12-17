@@ -29,8 +29,9 @@
 //       register folds into the post-adder (absorbDsp*);
 //     - the byte lanes V3EmitStruct split a memory into go back into one
 //       RAMB36E1 with a write enable per byte (mergeLanes);
-//     - a synchronous-read memory of up to 64 words / 512 bits is RAM64X1D
-//       with its read registers outside, not a block RAM (emitLutram);
+//     - a synchronous-read memory of up to --map-only-bram-threshold words
+//       (512) is distributed RAM (RAM64X1D; RAM256X1S for one address or a
+//       ROM) with its read registers outside, not a block RAM (emitLutram);
 //     - a register read only in complement is stored inverted
 //       (flipRegisterPolarity, after abc), removing the inverter LUT1s.
 //
@@ -4361,7 +4362,7 @@ private:
             = {"LUT1",     "LUT2",     "LUT3",     "LUT4",    "LUT5",   "LUT6",   "FDRE",
                "FDSE",     "FDCE",     "FDPE",     "FDRE_1",  "FDSE_1", "FDCE_1", "FDPE_1",
                "LDCE",     "LDPE",     "MUXF7",    "MUXF8",   "CARRY4", "MUXCY",  "XORCY",
-               "RAM32X1S", "RAM32X1D", "RAM64X1S", "RAM64X1D"};
+               "RAM32X1S", "RAM32X1D", "RAM64X1S", "RAM64X1D", "RAM256X1S"};
         std::vector<bool> live(m_pending.size(), v3Global.opt.mapOnlyKeepUnread());
         std::unordered_map<std::string, size_t> driver;  // net -> cell
         std::vector<size_t> work;
@@ -5948,6 +5949,12 @@ private:
             in("RSTREGB");
             in("WEA", 2);
             in("WEBWE", 4);
+        } else if (t == "RAM256X1S") {
+            out("O");
+            in("A", 8);
+            in("D");
+            in("WCLK");
+            in("WE");
         } else if (t == "RAM64X1D") {
             out("DPO");
             out("SPO");
@@ -6849,10 +6856,13 @@ private:
             emitLutram(c, pins);  // asynchronous reads: distributed RAM
             return;
         }
-        // A small synchronous-read memory (up to 64 words, 512 bits) is
-        // distributed RAM with its read registers outside, not a block RAM
-        if (!tdp && depth <= 64 && depth * dw <= 512 && !pins.hasImage
-            && paramStr(c, "INIT_FILE").size() <= 2) {
+        // A synchronous-read memory of up to --map-only-bram-threshold words
+        // (512 by default) is distributed RAM with its read registers outside,
+        // not a block RAM: one RAMB36 each for a few small buffers fills the
+        // block RAM columns and congests the routing around them.  An initial
+        // image goes into the LUTs' INIT (the image step, which replaces block
+        // RAM contents in a placed design, does not reach it there).
+        if (!tdp && depth <= v3Global.opt.mapOnlyBramThreshold()) {
             emitLutram(c, pins, true);
             return;
         }
@@ -7213,7 +7223,7 @@ private:
             return it == pins.outs.end() ? std::vector<std::string>{} : it->second;
         };
         // Initial contents (an initial block's image, or $readmemh INIT_FILE on the primitive):
-        // bit b of word k is INIT bit k % 64 of bit b's cell for block k / 64
+        // bit b of word k is INIT bit k % n of bit b's cell for block k / n, n the cell's words
         std::vector<MemWord> image = pins.image;
         for (const auto& p : c.params) {
             if (pins.hasImage || p.first != "INIT_FILE") continue;
@@ -7224,14 +7234,6 @@ private:
                 v3error("Synthesis: " << "memory " + c.name + ": INIT_FILE " + f
                                              + " not readable; contents left 0");
         }
-        const auto initOf = [&](int b, int d) {
-            std::string bits(64, '0');  // MSB first
-            for (int i = 0; i < 64; ++i) {
-                const size_t k = static_cast<size_t>(d) * 64 + i;
-                if (memBit(image, k, b)) bits[63 - i] = '1';
-            }
-            return "\"" + bits + "\"";
-        };
         const bool sp = c.type == "memory_sp" || c.type == "memory_sp_sync";
         const std::string clk = pinNets("clk").empty() ? "\"0\"" : pinNets("clk")[0];
         const std::string weBit = wordWe(pins);
@@ -7279,43 +7281,81 @@ private:
                 reads[r].second = raw;
             }
         }
-        const int nblk = (depth + 63) / 64;
+        // A memory read and written at one address (single port), or never
+        // written (a ROM: its contents are the image), is RAM256X1S above 64
+        // words: 256 words of a bit in one SLICEM (four LUTs and the slice's
+        // F7/F8 muxes), against 64 in each two-LUT RAM64X1D.
+        // (a synchronous memory read where it is written comes as a 1w1r
+        // whose two address ports are the same nets)
+        const bool weConst0 = weBit == "\"0\"";
+        const bool oneAddr
+            = sp || (reads.size() == 1 && (weConst0 || reads[0].first == waddr));
+        const bool wide = oneAddr && depth > 64;
+        const int blkW = wide ? 8 : 6;  // address bits within a cell
+        const int blkWords = 1 << blkW;
+        const int nblk = (depth + blkWords - 1) / blkWords;
         int hiW = 0;
         while ((1 << hiW) < nblk) ++hiW;
         auto bitOr0 = [](const std::vector<std::string>& v, size_t i) {
             return i < v.size() ? v[i] : std::string("\"0\"");
         };
-        std::vector<std::string> blockWe;
-        for (int d = 0; d < nblk; ++d) {
-            std::string en = weBit;
-            for (int i = 0; i < hiW; ++i)
-                en = andNet(en,
-                            (d >> i) & 1 ? bitOr0(waddr, 6 + i) : notNet(bitOr0(waddr, 6 + i)));
-            blockWe.push_back(en);
-        }
+        // the write enable of block d for data bit b: a byte-lane memory
+        // writes each byte under its own enable
+        std::map<std::pair<size_t, int>, std::string> blockWeMemo;
+        const auto blockWe = [&](int b, int d) -> std::string {
+            const size_t lane = pins.weBytes.empty()
+                                    ? 0
+                                    : std::min(static_cast<size_t>(b / 8), pins.weBytes.size() - 1);
+            const auto key = std::make_pair(lane, d);
+            const auto it = blockWeMemo.find(key);
+            if (it != blockWeMemo.end()) return it->second;
+            std::string en = pins.weBytes.empty() ? weBit : pins.weBytes[lane];
+            if (en != "\"0\"") {
+                for (int i = 0; i < hiW; ++i)
+                    en = andNet(en, (d >> i) & 1 ? bitOr0(waddr, blkW + i)
+                                                 : notNet(bitOr0(waddr, blkW + i)));
+            }
+            return blockWeMemo[key] = en;
+        };
+        const auto initOf = [&](int b, int d) {
+            std::string bits(blkWords, '0');  // MSB first
+            for (int i = 0; i < blkWords; ++i) {
+                const size_t k = static_cast<size_t>(d) * blkWords + i;
+                if (memBit(image, k, b)) bits[blkWords - 1 - i] = '1';
+            }
+            return "\"" + bits + "\"";
+        };
         for (size_t r = 0; r < reads.size(); ++r) {
             const std::vector<std::string>& raddr = reads[r].first;
             const std::vector<std::string>& rdata = reads[r].second;
             std::vector<std::string> rhi;
-            for (int i = 0; i < hiW; ++i) rhi.push_back(bitOr0(raddr, 6 + i));
+            for (int i = 0; i < hiW; ++i) rhi.push_back(bitOr0(raddr, blkW + i));
             for (int b = 0; b < dw && b < static_cast<int>(rdata.size()); ++b) {
                 std::vector<std::string> blk;
                 for (int d = 0; d < nblk; ++d) {
-                    const std::string dpo = nblk == 1 ? rdata[b] : newNet();
-                    blk.push_back(dpo);
+                    const std::string out = nblk == 1 ? rdata[b] : newNet();
+                    blk.push_back(out);
+                    const std::string name = sanitize(c.name) + "_r" + std::to_string(r) + "_b"
+                                             + std::to_string(b) + "_d" + std::to_string(d);
                     std::vector<std::pair<std::string, std::string>> ins
                         = {{"WCLK", "[" + clk + "]"},
-                           {"WE", "[" + blockWe[d] + "]"},
+                           {"WE", "[" + blockWe(b, d) + "]"},
                            {"D", "[" + bitOr0(wdata, b) + "]"}};
+                    if (wide) {
+                        // one address: the read port's (a ROM has no write address)
+                        std::vector<std::string> a;
+                        for (int i = 0; i < blkW; ++i) a.push_back(bitOr0(raddr, i));
+                        ins.emplace_back("A", bitsJson(a));
+                        cell("RAM256X1S", name, {{"INIT", initOf(b, d)}}, ins,
+                             {{"O", "[" + out + "]"}});
+                        continue;
+                    }
                     for (int i = 0; i < 6; ++i)
                         ins.emplace_back("A" + std::to_string(i), "[" + bitOr0(waddr, i) + "]");
                     for (int i = 0; i < 6; ++i)
                         ins.emplace_back("DPRA" + std::to_string(i), "[" + bitOr0(raddr, i) + "]");
-                    cell("RAM64X1D",
-                         sanitize(c.name) + "_r" + std::to_string(r) + "_b" + std::to_string(b)
-                             + "_d" + std::to_string(d),
-                         {{"INIT", initOf(b, d)}}, ins,
-                         {{"SPO", "[" + newNet() + "]"}, {"DPO", "[" + dpo + "]"}});
+                    cell("RAM64X1D", name, {{"INIT", initOf(b, d)}}, ins,
+                         {{"SPO", "[" + newNet() + "]"}, {"DPO", "[" + out + "]"}});
                 }
                 if (nblk > 1) muxTree(blk, rhi, rdata[b]);
             }
