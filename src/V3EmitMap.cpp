@@ -1446,6 +1446,9 @@ class Mapper final {
 public:
     void run(const std::string& filename) {
         const std::string text = V3EmitStruct::emitString();
+        // Anything lowering could not turn into hardware is an error: stop here, before a
+        // netlist missing that logic reaches mapping, ERC or place and route.
+        V3Error::abortIfErrors();
         std::map<std::string, svs_netlist::Module> mods;
         {
             svs_netlist::Lexer lx{text, "<struct>"};

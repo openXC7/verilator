@@ -631,6 +631,26 @@ private:
         nodep->v3error("Synthesis: " << msg);
     }
     static void errMsg(const std::string& msg) { v3error("Synthesis: " << msg); }
+    // Statements with no hardware meaning, which synthesis may drop: output, simulation
+    // control, delays, assertions and coverage.  Anything else that cannot be lowered is an
+    // error, never a silent loss.
+    static bool isNoHardwareStmt(const AstNode* nodep) {
+        return VN_IS(nodep, Display) || VN_IS(nodep, Stop) || VN_IS(nodep, Finish)
+               || VN_IS(nodep, Delay) || VN_IS(nodep, NodeCoverOrAssert)
+               || VN_IS(nodep, PrintTimeScale) || VN_IS(nodep, TimeFormat) || VN_IS(nodep, SFormat)
+               || VN_IS(nodep, FClose) || VN_IS(nodep, FFlush) || VN_IS(nodep, Comment)
+               || VN_IS(nodep, StmtPragma);
+    }
+    static bool noHardware(const AstNode* nodep) {
+        for (; nodep; nodep = nodep->nextp()) {
+            if (const AstBegin* const bp = VN_CAST(nodep, Begin)) {
+                if (!noHardware(bp->stmtsp())) return false;
+            } else if (!isNoHardwareStmt(nodep)) {
+                return false;
+            }
+        }
+        return true;
+    }
     void warnNode(const AstNode* nodep, const std::string& msg) {
         warn(msg + " (" + nodep->prettyTypeNameQ() + " at " + nodep->fileline()->ascii() + ")");
     }
@@ -1140,8 +1160,12 @@ private:
                     && !evalMemInit(VN_AS(nodep, NodeProcedure)->stmtsp())) {
                     if (VN_IS(nodep, InitialStatic)) {
                         noteStaticInit(VN_AS(nodep, NodeProcedure)->stmtsp());
+                    } else if (noHardware(VN_AS(nodep, NodeProcedure)->stmtsp())) {
+                        warnNode(nodep, "initial block with no hardware effect dropped");
                     } else {
-                        warnNode(nodep, "initial block dropped (not synthesisable)");
+                        errNode(nodep, "initial block not supported: its assignments would be"
+                                       " lost (only $readmem and constant initial values of"
+                                       " registers and memories are synthesised)");
                     }
                 }
             } else if (VN_IS(nodep, Final)) {
@@ -1159,7 +1183,7 @@ private:
                 // in the design's logic is reported where it occurs.
                 warnNode(nodep, "class declaration dropped (no hardware)");
             } else {
-                warnNode(nodep, "unsupported module item dropped");
+                errNode(nodep, "unsupported module item " + nodep->prettyTypeNameQ());
             }
         }
     }
@@ -1195,11 +1219,10 @@ private:
                 all = false;
             } else if (AstBegin* const bp = VN_CAST(nodep, Begin)) {
                 all &= harvestReadMem(bp->stmtsp());
-            } else if (AstIf* const ip = VN_CAST(nodep, If)) {
-                // both branches are harvested whatever the first found
-                const bool thenOk = harvestReadMem(ip->thensp());
-                const bool elseOk = harvestReadMem(ip->elsesp());
-                all = all && thenOk && elseOk;
+            } else if (VN_IS(nodep, If)) {
+                // Which branch runs depends on its condition: the interpreter (evalMemInit)
+                // evaluates it.  Harvesting both would load whichever file came last.
+                return false;
             } else if (VN_IS(nodep, Comment) || VN_IS(nodep, Var)) {
             } else {
                 all = false;
@@ -1252,6 +1275,17 @@ private:
         std::unordered_map<const AstVar*, uint64_t> scalars;
         std::unordered_map<const AstVar*, std::vector<uint64_t>> arrays;
         std::unordered_set<const AstVar*> written;
+        std::unordered_set<const AstVar*> wideZeroed;  // wide scalars set to 0 (their power-up)
+        std::vector<std::pair<const AstVar*, std::string>> readMems;  // $readmem(file, mem) run
+        // Non-blocking assignments take effect when the block ends (IEEE 1800 4.9.4): their
+        // targets and values are taken where they run, applied by flushNba()
+        struct Nba final {
+            const AstVar* varp;
+            long long idx;  // element of an array; -1 for a whole variable
+            uint64_t val;
+            int width;
+        };
+        std::vector<Nba> nbas;
         long long steps = 0;
         int depth = 0;
         bool failed = false;
@@ -1286,8 +1320,25 @@ private:
             unpackedOf(varp->dtypep(), depth, lo);
             return lo;
         }
+        // A string operand: a string literal, or a parameter holding one
+        static bool strOf(AstNodeExpr* ep, std::string& out) {
+            const AstConst* cp = VN_CAST(ep, Const);
+            if (!cp) {
+                if (const AstVarRef* const vp = VN_CAST(ep, VarRef))
+                    cp = VN_CAST(vp->varp()->valuep(), Const);
+            }
+            if (!cp || !(cp->num().isString() || cp->num().isFromString())) return false;
+            out = cp->num().toString();
+            return true;
+        }
         uint64_t eval(AstNodeExpr* ep) {
             if (!failed) lastp = ep;
+            if (VN_IS(ep, EqN) || VN_IS(ep, NeqN)) {
+                AstNodeBiop* const bp = VN_AS(ep, NodeBiop);
+                std::string a, b;
+                if (!strOf(bp->lhsp(), a) || !strOf(bp->rhsp(), b)) return fail();
+                return VN_IS(ep, EqN) ? (a == b) : (a != b);
+            }
             if (++steps > 20000000) return fail();
             if (ep->width() > 64) return fail();
             const int w = ep->width();
@@ -1485,6 +1536,81 @@ private:
                 return;
             }
         }
+        // A constant zero into something wider than 64 bits (`mem[i] = '0;` with wide words):
+        // the one wide value modelled, as everything starts at zero
+        static bool wideZero(AstNodeAssign* ap) {
+            if (ap->lhsp()->width() <= 64) return false;
+            if (VN_IS(ap->rhsp(), CReset)) return true;
+            const AstConst* const cp = VN_CAST(ap->rhsp(), Const);
+            return cp && cp->num().isNumber() && !cp->num().isFourState() && cp->num().isEqZero();
+        }
+        void assignStmt(AstNodeAssign* ap) {
+            if (wideZero(ap)) {
+                const AstNodeExpr* lp = ap->lhsp();
+                if (const AstArraySel* const asp = VN_CAST(lp, ArraySel)) {
+                    const AstVarRef* const vp = VN_CAST(asp->fromp(), VarRef);
+                    if (!vp) {
+                        failed = true;
+                        return;
+                    }
+                    const long long i
+                        = static_cast<long long>(eval(asp->bitp())) - arrayLo(vp->varp());
+                    std::vector<uint64_t>& arr = arrayOf(vp->varp());
+                    if (i >= 0 && i < static_cast<long long>(arr.size())) arr[i] = 0;
+                    written.insert(vp->varp());
+                } else if (const AstVarRef* const vp = VN_CAST(lp, VarRef)) {
+                    wideZeroed.insert(vp->varp());
+                } else {
+                    failed = true;
+                }
+                return;
+            }
+            if (!VN_IS(ap, AssignDly)) {
+                assign(ap->lhsp(), eval(ap->rhsp()));
+                return;
+            }
+            const uint64_t v = eval(ap->rhsp());
+            if (AstVarRef* const vp = VN_CAST(ap->lhsp(), VarRef)) {
+                nbas.push_back({vp->varp(), -1, v, ap->lhsp()->width()});
+            } else if (AstArraySel* const asp = VN_CAST(ap->lhsp(), ArraySel)) {
+                AstVarRef* const vp = VN_CAST(asp->fromp(), VarRef);
+                if (!vp) {
+                    failed = true;
+                    return;
+                }
+                const long long i
+                    = static_cast<long long>(eval(asp->bitp())) - arrayLo(vp->varp());
+                nbas.push_back({vp->varp(), i, v, ap->lhsp()->width()});
+            } else {
+                failed = true;  // a non-blocking write to a part of a variable
+            }
+        }
+        void flushNba() {
+            for (const Nba& n : nbas) {
+                if (n.idx < 0) {
+                    scalars[n.varp] = mask(n.val, n.width);
+                } else {
+                    std::vector<uint64_t>& arr = arrayOf(n.varp);
+                    if (n.idx < static_cast<long long>(arr.size()))
+                        arr[n.idx] = mask(n.val, n.width);
+                }
+                written.insert(n.varp);
+            }
+            nbas.clear();
+        }
+        // $readmemh / $readmemb with a constant file name into a whole array
+        bool readMemStmt(AstNode* nodep) {
+            AstReadMem* const rp = VN_CAST(nodep, ReadMem);
+            if (!rp) return false;
+            const AstVarRef* const mp = VN_CAST(rp->memp(), VarRef);
+            std::string f;
+            if (!mp || !strOf(rp->filenamep(), f) || rp->lsbp() || rp->msbp()) {
+                failed = true;
+                return true;
+            }
+            readMems.emplace_back(mp->varp(), f);
+            return true;
+        }
         void run(AstNode* nodep) {
             for (; nodep; nodep = nodep->nextp()) {
                 if (!failed) lastp = nodep;
@@ -1494,7 +1620,9 @@ private:
                 }
                 if (VN_IS(nodep, Comment)) continue;
                 if (AstNodeAssign* const ap = VN_CAST(nodep, NodeAssign)) {
-                    assign(ap->lhsp(), eval(ap->rhsp()));
+                    assignStmt(ap);
+                } else if (readMemStmt(nodep)) {
+                } else if (isNoHardwareStmt(nodep)) {
                 } else if (AstBegin* const bp = VN_CAST(nodep, Begin)) {
                     run(bp->stmtsp());
                 } else if (AstInitialStaticStmt* const sp = VN_CAST(nodep, InitialStaticStmt)) {
@@ -1535,7 +1663,9 @@ private:
         void runOne(AstNode* nodep) {  // one statement, not its siblings
             if (VN_IS(nodep, Comment) || VN_IS(nodep, Var)) return;
             if (AstNodeAssign* const ap = VN_CAST(nodep, NodeAssign)) {
-                assign(ap->lhsp(), eval(ap->rhsp()));
+                assignStmt(ap);
+            } else if (readMemStmt(nodep)) {
+            } else if (isNoHardwareStmt(nodep)) {
             } else if (AstBegin* const bp = VN_CAST(nodep, Begin)) {
                 run(bp->stmtsp());
             } else if (AstInitialStaticStmt* const sp = VN_CAST(nodep, InitialStaticStmt)) {
@@ -1583,30 +1713,77 @@ private:
             }
         }
     };
+    // Runs an initial block and keeps everything it set up: a memory's $readmem file or the
+    // words it computed, a register's power-up value.  False (and the block is reported) when
+    // the interpreter could not run it to the end.
     bool evalMemInit(AstNode* stmtsp) {
         if (!stmtsp) return false;
         InitEval ev{*this};
         ev.run(stmtsp);
+        ev.flushNba();
         if (ev.failed) {
             if (std::getenv("STRUCT_DEBUG_INIT") && ev.lastp)
                 std::cerr << "struct: initial-block interpreter gave up at "
                           << ev.lastp->typeName() << " " << ev.lastp->fileline()->ascii() << "\n";
             return false;
         }
-        bool any = false;
+        std::unordered_set<const AstVar*> fromFile;
+        for (const auto& rm : ev.readMems) {
+            const auto mit = m_mems.find(rm.first);
+            if (mit == m_mems.end() || mit->second.asRegs) return false;  // reported by the caller
+            if (ev.written.count(rm.first)) return false;  // file and computed words: not modelled
+            std::string f = rm.second;
+            if (f.size() >= 2 && f.front() == '"' && f.back() == '"')
+                f = f.substr(1, f.size() - 2);
+            mit->second.initFile = f;
+            fromFile.insert(rm.first);
+        }
         for (const AstVar* varp : ev.written) {
             const auto mit = m_mems.find(varp);
-            if (mit == m_mems.end()) continue;
-            SMem& m = mit->second;
-            const std::vector<uint64_t>& arr = ev.arrayOf(varp);
-            m.initWords.assign(m.depth, 0);
-            for (int i = 0; i < m.depth && i < static_cast<int>(arr.size()); ++i)
-                m.initWords[i] = arr[i];
-            m.hasInitWords = true;
-            any = true;
+            if (mit != m_mems.end()) {
+                SMem& m = mit->second;
+                const std::vector<uint64_t>& arr = ev.arrayOf(varp);
+                // All zero is how every memory starts: no image (the only image a memory
+                // wider than 64 bits can be given here)
+                if (std::all_of(arr.begin(), arr.end(), [](uint64_t w) { return w == 0; }))
+                    continue;
+                if (m.dataWidth > 64) return false;
+                m.initWords.assign(m.depth, 0);
+                for (int i = 0; i < m.depth && i < static_cast<int>(arr.size()); ++i)
+                    m.initWords[i] = arr[i];
+                m.hasInitWords = true;
+                continue;
+            }
+            // A scalar: its final value is the register's power-up value.  Function locals
+            // and the block's own variables (loop counters) are not hardware.
+            if (varp->isFuncLocal() || varp->isFuncReturn() || varp->isNet()) continue;
+            if (ev.arrays.count(varp)) return false;  // an unpacked array that is not a memory
+            if (varp->width() > 64) return false;
+            const auto sit = ev.scalars.find(varp);
+            if (sit == ev.scalars.end()) continue;
+            m_initVals.push_back({sanitizeName(m_genPrefix + varp->prettyName()), sit->second,
+                                  varp->width(), blockLocal(stmtsp, varp)});
         }
-        return any;
+        return true;
     }
+    // A variable declared inside the initial block itself (`for (int i = ...)`)
+    static bool blockLocal(AstNode* stmtsp, const AstVar* varp) {
+        bool found = false;
+        for (AstNode* np = stmtsp; np && !found; np = np->nextp()) {
+            np->foreach([&](const AstVar* vp) {
+                if (vp == varp) found = true;
+            });
+        }
+        return found;
+    }
+    // Power-up values of registers that initial blocks set (fillStaticInits applies them)
+    struct InitVal final {
+        std::string name;
+        uint64_t value;
+        int width;
+        bool local;
+    };
+    std::vector<InitVal> m_initVals;
 
     // `reg r = CONST;` with no other driver (a configuration knob only a
     // testbench would poke) is the constant: `initial static` values are
@@ -1632,6 +1809,7 @@ private:
         // up there on an FPGA: the value goes onto its register cells as
         // INIT_VAL (the slice a cell holds, when the register was split)
         const auto powerUp = [&](const std::string& name, const uint64_t v) {
+            bool placed = false;
             for (SItem& it : m_items) {
                 if (it.kind != SItem::CELL || (it.prim != "dff_en" && it.prim != "dffn_en"))
                     continue;
@@ -1660,8 +1838,15 @@ private:
                     uint64_t part = lo >= 64 ? 0 : (v >> lo);
                     if (w > 0 && w < 64) part &= (uint64_t{1} << w) - 1;
                     if (part) it.params.emplace_back("INIT_VAL", sizedHex(part, 64));
+                    placed = true;
                 }
             }
+            // No flip-flop carries the value: fine for combinational logic (LiteX declares
+            // `reg x = 1'd1; always @(*) ...`), but say so.  TODO: an error when the name is
+            // written by a clocked block.
+            if (!placed)
+                warn("initial value " + std::to_string(v) + " of " + name
+                     + " has no register to carry it (combinational?)");
         };
         for (const auto& kv : m_staticInits) {
             if (!written.count(kv.first) || kv.second->num().width() > 64
@@ -1676,6 +1861,25 @@ private:
             if (!m.asRegs || !m.hasInitWords) continue;
             for (size_t k = 0; k < m.regNames.size() && k < m.initWords.size(); ++k) {
                 if (m.initWords[k]) powerUp(m.regNames[k], m.initWords[k]);
+            }
+        }
+        // Values initial blocks gave registers: the power-up value of a register the logic
+        // writes; the constant value of a variable it only reads (`initial x = 0;`)
+        std::unordered_set<std::string> readByLogic;
+        for (const SItem& it : m_items) {
+            for (const std::string& r : it.reads) readByLogic.insert(r);
+        }
+        for (const InitVal& iv : m_initVals) {
+            if (iv.local) continue;
+            if (written.count(iv.name)) {
+                if (iv.value) powerUp(iv.name, iv.value);
+            } else if (readByLogic.count(iv.name)) {
+                warn("variable " + iv.name
+                     + " is only assigned by an initial block; treated as"
+                       " the constant "
+                     + std::to_string(iv.value));
+                addAssign(iv.name, constExpr(iv.value, iv.width));
+                written.insert(iv.name);
             }
         }
         for (const auto& kv : m_staticInits) {
@@ -2171,7 +2375,8 @@ private:
                 if (AstAssignW* const wp = VN_CAST(sp, AssignW)) {
                     lowerContAssign(wp);
                 } else {
-                    warnNode(sp, "unexpected statement in continuous assign");
+                    errNode(sp,
+                            "unexpected statement in continuous assign: " + sp->prettyTypeNameQ());
                 }
             }
             return;
@@ -2975,7 +3180,7 @@ private:
     void lowerStmt(AstNode* nodep, Env& env) {
         if (AstNodeAssign* const ap = VN_CAST(nodep, NodeAssign)) {
             if (VN_IS(ap, AssignForce)) {
-                warnNode(nodep, "force/release dropped");
+                errNode(nodep, "force/release not supported");
                 return;
             }
             const bool blocking = !VN_IS(ap, AssignDly);
@@ -3006,9 +3211,10 @@ private:
             } else if (AstFuncRef* const fp = VN_CAST(sp->exprp(), FuncRef)) {
                 inlineCall(fp, env, nullptr);
             } else if (VN_IS(sp->exprp(), CMethodHard) || VN_IS(sp->exprp(), MethodCall)) {
-                warnNode(nodep, "method call dropped");
+                errNode(nodep, "method call not supported");
             } else {
-                warnNode(nodep, "expression statement dropped");
+                errNode(nodep,
+                        "expression statement not supported: " + sp->exprp()->prettyTypeNameQ());
             }
         } else if (VN_IS(nodep, Var) || VN_IS(nodep, Comment) || VN_IS(nodep, CReset)
                    || VN_IS(nodep, StmtPragma)) {
@@ -3027,15 +3233,13 @@ private:
                 onlyResets = ap && VN_IS(ap->rhsp(), CReset);
             }
             if (!onlyResets) lowerStmts(isp->stmtsp(), env);
-        } else if (VN_IS(nodep, Display) || VN_IS(nodep, Stop) || VN_IS(nodep, Finish)
-                   || VN_IS(nodep, Delay) || VN_IS(nodep, NodeCoverOrAssert)
-                   || VN_IS(nodep, PrintTimeScale) || VN_IS(nodep, TimeFormat)
-                   || VN_IS(nodep, NodeReadWriteMem) || VN_IS(nodep, SFormat)
-                   || VN_IS(nodep, FClose) || VN_IS(nodep, FFlush)) {
+        } else if (isNoHardwareStmt(nodep)) {
             warnNode(nodep, "non-synthesisable statement dropped");
-        } else if (AstEventControl* const ep = VN_CAST(nodep, EventControl)) {
-            warnNode(nodep, "event control dropped; body kept");
-            lowerStmts(ep->stmtsp(), env);
+        } else if (VN_IS(nodep, NodeReadWriteMem)) {
+            errNode(nodep, "$readmem/$writemem in a procedural block not supported (only in an"
+                           " initial block)");
+        } else if (VN_IS(nodep, EventControl)) {
+            errNode(nodep, "event control inside a procedural block not supported");
         } else {
             nodep->v3error("Synthesis would drop this statement: unsupported "
                            << nodep->prettyTypeNameQ());
@@ -4178,7 +4382,7 @@ private:
             lv.text = lv.key;
             return lv;
         }
-        warnNode(lhsp, "unsupported assignment target");
+        errNode(lhsp, "unsupported assignment target");
         return lv;
     }
 
@@ -4388,7 +4592,10 @@ private:
             const std::string root = splitSliceKey(key, base, lo, w) ? base : key;
             if (env.cur.count(key) || env.cur.count(root)) return readKey(key, env, true);
         }
-        warn("Incomplete if for " + key + " - using default 0");
+        // Only a local of the block or of an inlined function reaches here (variables that
+        // hold are handled above), with no value yet on this path: it is X by the language
+        // (an automatic has no earlier value to hold), so 0 is as good a value as any, not
+        // a substitution.  A loop counter assigned only inside one branch is the usual case.
         return constExpr(0, widthOfKey(key));
     }
 
@@ -4831,14 +5038,14 @@ private:
         }
         for (int iter = 0;; ++iter) {
             if (iter >= MAX_UNROLL) {
-                warnNode(lp, "loop exceeds " + std::to_string(MAX_UNROLL)
-                                 + " iterations; remaining iterations dropped");
+                errNode(lp, "loop exceeds " + std::to_string(MAX_UNROLL)
+                                + " iterations: cannot be unrolled");
                 return;
             }
             if (firstTestp) {
                 const SExpr c = lowerExpr(firstTestp->condp(), env);
                 if (!c.hasVal) {
-                    warnNode(lp, "loop with non-constant bound cannot be unrolled; dropped");
+                    errNode(lp, "loop with a non-constant bound cannot be unrolled");
                     return;
                 }
                 if (!c.val) return;
@@ -4848,7 +5055,8 @@ private:
                     if (sp == lastTestp) {
                         const SExpr c = lowerExpr(lastTestp->condp(), env);
                         if (!c.hasVal) {
-                            warnNode(lp, "do-while loop with non-constant test; dropped");
+                            errNode(lp, "do-while loop with a non-constant test cannot be"
+                                        " unrolled");
                             return;
                         }
                         if (!c.val) return;
@@ -4872,15 +5080,15 @@ private:
         AstNodeFTask* const taskp = refp->taskp();
         SExpr zero = constExpr(0, refp->width() > 0 ? refp->width() : 1);
         if (!taskp) {
-            warnNode(refp, "unresolved call to " + refp->prettyName());
+            errNode(refp, "unresolved call to " + refp->prettyName());
             return zero;
         }
         if (taskp->dpiImport() || taskp->prototype()) {
-            warnNode(refp, "DPI / prototype call to " + refp->prettyName() + " replaced by 0");
+            errNode(refp, "DPI / prototype call to " + refp->prettyName() + " replaced by 0");
             return zero;
         }
         if (m_inlineDepth >= MAX_INLINE_DEPTH) {
-            warnNode(refp, "inlining depth exceeded at " + refp->prettyName());
+            errNode(refp, "inlining depth exceeded at " + refp->prettyName());
             return zero;
         }
         ++m_inlineDepth;
@@ -5090,7 +5298,7 @@ private:
                     return e;
                 }
             }
-            warnNode(nodep, "enum item without constant value");
+            errNode(nodep, "enum item without constant value");
             return constExpr(0, width);
         }
         if (AstCond* const cp = VN_CAST(nodep, Cond)) {
@@ -5174,7 +5382,7 @@ private:
             const SExpr src = materialize(lowerExpr(rp->srcp(), env));
             const SExpr cnt = lowerExpr(rp->countp(), env);
             if (!cnt.hasVal) {
-                warnNode(nodep, "replicate with non-constant count");
+                errNode(nodep, "replicate with non-constant count");
                 return constExpr(0, width);
             }
             if (src.hasVal && width <= 64) {
@@ -5262,11 +5470,11 @@ private:
         }
         if (VN_IS(nodep, CReset)) return constExpr(0, width);
         if (VN_IS(nodep, VarXRef)) {
-            warnNode(nodep, "hierarchical reference replaced by 0");
+            errNode(nodep, "hierarchical reference replaced by 0");
             return constExpr(0, width);
         }
         if (VN_IS(nodep, StructSel) || VN_IS(nodep, MemberRef)) {
-            warnNode(nodep, "unpacked struct member select replaced by 0");
+            errNode(nodep, "unpacked struct member select replaced by 0");
             return constExpr(0, width);
         }
         if (AstCExpr* const cxp = VN_CAST(nodep, CExpr)) {
@@ -5278,11 +5486,11 @@ private:
                 if (const AstText* const tp = VN_CAST(np, Text)) text += tp->text();
             }
             if (text.find("_vm_contextp__->") != std::string::npos) {
-                warnNode(nodep, "simulator runtime query treated as 0");
+                errNode(nodep, "simulator runtime query treated as 0");
                 return constExpr(0, width);
             }
         }
-        warnNode(nodep, "unsupported expression replaced by 0");
+        errNode(nodep, "unsupported expression replaced by 0");
         return constExpr(0, width);
     }
 
@@ -5606,7 +5814,7 @@ private:
                 while ((1ULL << r) < a.val && r < 64) ++r;
                 return constExpr(r, width);
             }
-            warnNode(up, "$clog2 of non-constant replaced by 0");
+            errNode(up, "$clog2 of non-constant replaced by 0");
             return constExpr(0, width);
         }
         if (VN_IS(up, CountOnes)) {
@@ -5632,7 +5840,7 @@ private:
             return resize(terms[0], width, false);
         }
         if (VN_IS(up, IsUnknown)) return constExpr(0, 1);  // no X in hardware
-        warnNode(up, "unsupported unary operator replaced by operand");
+        errNode(up, "unsupported unary operator replaced by operand");
         return resize(a, width, false);
     }
 
@@ -5808,9 +6016,9 @@ private:
         BiopInfo info;
         if (!biopInfo(bp, info)) {
             if (VN_IS(bp, Pow) || VN_IS(bp, PowSS) || VN_IS(bp, PowSU) || VN_IS(bp, PowUS)) {
-                warnNode(bp, "non-constant power operator replaced by 0");
+                errNode(bp, "non-constant power operator replaced by 0");
             } else {
-                warnNode(bp, "unsupported binary operator replaced by 0");
+                errNode(bp, "unsupported binary operator replaced by 0");
             }
             return constExpr(0, width);
         }
@@ -6382,7 +6590,11 @@ private:
                     }
                 }
             }
-            if (nr == 1) m_renames[rdName(0)] = m.name + "_rdata";
+            // A single read port's net is tidied from <mem>_rdata1 to <mem>_rdata, unless the
+            // design already has a signal of that name (a memory "mem" beside a port
+            // "mem_rdata"): renaming then would merge the two nets into one with two drivers.
+            if (nr == 1 && !netNameTaken(m.name + "_rdata"))
+                m_renames[rdName(0)] = m.name + "_rdata";
         }
         applyRenames();
     }
@@ -6403,6 +6615,16 @@ private:
         return identExpr("clk", 1);
     }
     std::unordered_map<std::string, std::string> m_renames;
+    bool netNameTaken(const std::string& n) const {
+        if (m_widths.count(n)) return true;
+        for (const SDecl& d : m_decls)
+            if (d.name == n) return true;
+        for (const SDecl& d : m_wires)
+            if (d.name == n) return true;
+        for (const auto& kv : m_renames)
+            if (kv.second == n) return true;
+        return false;
+    }
     void applyRenames() {
         if (m_renames.empty()) return;
         auto ren = [&](std::string& s) {
@@ -6870,6 +7092,7 @@ void V3EmitStruct::emit(const std::string& filename) {
         return;
     }
     emitStructTo(os);
+    V3Error::abortIfErrors();  // never leave a netlist missing logic that was in the source
 }
 
 std::string V3EmitStruct::emitString() {
