@@ -133,8 +133,8 @@ struct SItem final {
     std::vector<std::string> reads;  // identifiers consumed
     std::vector<std::string> writes;  // identifiers driven (root names)
     bool keep = false;  // never removed by DCE (memories, user cells)
-    const AstAlways* heldIn = nullptr;  // drives a block's static local that this block does
-                                        // not assign on every path
+    const AstNode* heldIn = nullptr;  // drives a block's static local that this block does
+                                      // not assign on every path
     std::string text;  // COMMENT
 };
 
@@ -350,6 +350,7 @@ class StructModule final {
     std::unordered_set<std::string> m_loopIdxKeys;  // keys of this block's for loop indices
     std::unordered_set<std::string>
         m_procLocalNames;  // variables declared inside procedural blocks
+    std::unordered_set<std::string> m_heldLocals;  // keys of locals seedHeldLocal has given a net
     std::unordered_set<std::string> m_procStaticNames;  // ... those that keep their value
     std::unordered_set<std::string> m_portElems;  // names of the elements of port arrays (arr[3])
     SExpr m_clk;
@@ -2026,7 +2027,7 @@ private:
                 continue;
             }
             AstVar* const varp = refp->varp();
-            if (m_localKey.count(varp)) {  // of an inlined function, whose locals are temporaries
+            if (m_localKey.count(varp)) {  // of an inlined function
                 lowerStmt(asp, env);
                 continue;
             }
@@ -2090,6 +2091,12 @@ private:
         if (lv.memDynamic) {
             errNode(ap, "continuous assign with dynamic array index unsupported");
             return;
+        }
+        std::map<std::string, HoldSplit> memo;
+        if (m_muxes.count(rhs.text) && splitHold(rhs, lv.text, memo).holds) {
+            ap->v3error("assign feeds '" << lv.text
+                                         << "' back to itself on some path, which is a latch\n"
+                                         << ap->warnMore() << "... Suggest using always_latch");
         }
         if (rhs.text != lv.text) addAssign(lv.text, rhs, lv.refs);
     }
@@ -3297,13 +3304,24 @@ private:
     // assigned them: they hold a value from an earlier run of the block, which is a latch
     void checkHeldLocals() {
         std::vector<bool> alive;
-        std::set<std::pair<const AstAlways*, std::string>> told;
+        std::set<std::pair<const AstNode*, std::string>> told;
         for (size_t i = 0; i < m_items.size(); ++i) {
             const SItem& it = m_items[i];
             if (!it.heldIn) continue;
             if (alive.empty()) alive = markLive({});
             const std::string name = rootIdent(it.lhs);
-            if (alive[i] && told.emplace(it.heldIn, name).second) errLatch(it.heldIn, name);
+            if (!alive[i]) continue;
+            if (const AstAlways* const alwaysp = VN_CAST(it.heldIn, Always)) {
+                if (told.emplace(alwaysp, name).second) errLatch(alwaysp, name);
+            } else if (told.emplace(it.heldIn, "").second) {
+                it.heldIn->v3error(it.heldIn->prettyNameQ()
+                                   << " of a static function or task is read where it is not"
+                                      " assigned, so it would need a latch to hold its value from"
+                                      " an earlier call\n"
+                                   << it.heldIn->warnMore()
+                                   << "... Suggest assigning it on every path, or making the"
+                                      " function automatic");
+            }
         }
     }
 
@@ -3315,9 +3333,22 @@ private:
         SExpr d;  // value assigned where en is 1
         bool holds = false;  // some path keeps the old value
     };
+    // Is this net only another name for `key`?  One bit is written x[3] or x[3+:1].
+    bool isNetOf(const std::string& net, const std::string& key) const {
+        const auto it = m_netText.find(net);
+        if (it == m_netText.end()) return false;
+        const auto canonical = [](std::string t) {
+            t.erase(std::remove(t.begin(), t.end(), ' '), t.end());
+            const std::string one = "+:1]";
+            if (t.size() > one.size() && !t.compare(t.size() - one.size(), one.size(), one))
+                t.replace(t.size() - one.size(), one.size(), "]");
+            return t;
+        };
+        return canonical(it->second) == canonical(key);
+    }
     HoldSplit splitHold(const SExpr& v, const std::string& key,
                         std::map<std::string, HoldSplit>& memo) {
-        if (v.text == key) return {constExpr(0, 1), v, true};
+        if (v.text == key || isNetOf(v.text, key)) return {constExpr(0, 1), v, true};
         const auto mit = m_muxes.find(v.text);
         if (mit == m_muxes.end()) return {constExpr(1, 1), v, false};
         const auto cit = memo.find(v.text);  // mux trees are DAGs
@@ -3937,6 +3968,8 @@ private:
     void lowerAssign(AstNodeExpr* lhsp, AstNodeExpr* rhsp, bool blocking, Env& env) {
         if (AstVarRef* const lvp = VN_CAST(lhsp, VarRef)) {
             if (lvp->varp()->isUsedLoopIdx()) m_loopIdxKeys.insert(varName(lvp->varp()));
+            // No value given to a static local: it keeps what it has
+            if (VN_IS(rhsp, CReset) && m_heldLocals.count(varName(lvp->varp()))) return;
         }
         if (isUnpacked(lhsp)) {
             std::vector<SLVal> dst;
@@ -5510,22 +5543,18 @@ private:
                             << constText(f.overlap, width) << " matches more than one item"
                             << " (IEEE 1800-2023 12.5.3)");
         }
-        // --struct-only-full-case: a unique/priority case that names fewer values than its
-        // selector can hold is the designer's claim that the others never occur (a 5-bit
-        // counter that stops at 17), which is how vendor tools read the keyword; without
-        // the option it is an error, since the netlist would then need a latch
-        const bool trustKeyword = claimsFull && !hasDefault && f.full == CaseProp::NO
-                                  && v3Global.opt.structOnlyFullCase();
-        if (trustKeyword) {
-            warnNode(cp, "'" + kw + " case' is not full (selector value "
-                             + constText(f.unmatched, width)
-                             + " matches no item); taken as never occurring"
-                               " (--struct-only-full-case)");
-        } else if (claimsFull && !hasDefault && f.full == CaseProp::NO) {
-            cp->v3error("'" << kw << " case' is not full: selector value "
-                            << constText(f.unmatched, width)
-                            << " matches no item and there is no default"
-                            << " (IEEE 1800-2023 12.5.3)");
+        // A unique/priority case that names fewer values than its selector can hold is the
+        // designer's claim that the others never occur (a 5-bit counter that stops at 17, an
+        // enum's unused values).  It needs no latch if what it assigns has a value before it,
+        // which is then kept, as in simulation; finishBlock has the error when it has none.
+        // With --struct-only-full-case the claim is trusted, as vendor tools do.
+        const bool notFull = claimsFull && !hasDefault && f.full == CaseProp::NO;
+        const bool trustKeyword = notFull && v3Global.opt.structOnlyFullCase();
+        if (notFull) {
+            warnNode(cp, "case marked " + kw + " is not full (selector value "
+                             + constText(f.unmatched, width) + " matches no item); "
+                             + (trustKeyword ? "taken as never occurring (--struct-only-full-case)"
+                                             : "nothing is assigned on it"));
         }
         full = f.full == CaseProp::YES || trustKeyword;
         parallel = f.parallel == CaseProp::YES;
@@ -5810,6 +5839,18 @@ private:
     }
 
     // ---- function / task inlining (sv_transform inline_function / inline_task) ----
+    // A static local of a function starts a call with its value from the last one.  Give it a
+    // net that stands for that value: checkHeldLocals reports it if anything reads it.
+    void seedHeldLocal(const AstVar* varp, Env& env) {
+        if (varp->isUsedLoopIdx()) return;
+        if (VN_IS(varp->dtypep()->skipRefp(), UnpackArrayDType)) return;
+        const std::string key = m_localKey.at(varp);
+        const SExpr heldv = newWire(varp->width());
+        addAssign(heldv.text, constExpr(0, varp->width()));
+        m_items.back().heldIn = varp;
+        env.cur[key] = heldv;
+        m_heldLocals.insert(key);
+    }
     SExpr inlineCall(AstNodeFTaskRef* refp, Env& env, const AstVar** retVarOut) {
         AstNodeFTask* const taskp = refp->taskp();
         SExpr zero = constExpr(0, refp->width() > 0 ? refp->width() : 1);
@@ -5927,6 +5968,11 @@ private:
         fenv.cur = env.cur;
         fenv.next = env.next;
         fenv.order = env.order;
+        for (const AstVar* const lp : locals) {
+            if (!lp->lifetime().isAutomatic()) seedHeldLocal(lp, fenv);
+        }
+        // (the variable itself is always marked automatic)
+        if (retp && !taskp->lifetime().isAutomatic()) seedHeldLocal(retp, fenv);
         for (const auto& ai : argInit) fenv.cur[m_localKey.at(ai.first)] = ai.second;
         VL_RESTORER(m_seq);
         VL_RESTORER(m_latch);
@@ -6295,7 +6341,8 @@ private:
         }
         const std::string name = varName(varp);
         const auto cit = env.cur.find(name);
-        if (cit != env.cur.end() && !m_seq && m_procStaticNames.count(name)) {
+        if (cit != env.cur.end() && !m_seq
+            && (m_procStaticNames.count(name) || m_heldLocals.count(name))) {
             return assembleFromMap(name, onPath(cit->second), env.cur);
         }
         // a whole value with slice writes after it (word = x; word[8*k +: 8] = b;):

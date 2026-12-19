@@ -31,9 +31,8 @@ module t (
     endcase
   end
 
-  // 2'b11 matches nothing and there is no default
+  // 2'b11 matches nothing, there is no default and no value from before
   always_comb begin
-    y_notfull = '0;
     priority case (sel)
       2'd0: y_notfull = a;
       2'd1: y_notfull = b;

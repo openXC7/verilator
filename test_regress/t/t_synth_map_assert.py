@@ -11,14 +11,15 @@ test.scenarios('vlt')
 mapped = test.obj_dir + '/mapped.v'
 test.compile(verilator_flags2=[
     '--map-only-output', test.obj_dir + '/mapped.json', '--map-only-verilog', mapped,
-    '--map-only-partition-min', '1', '--map-only-no-iobuf', '--struct-only-report'
+    '--map-only-partition-min', '1', '--map-only-no-iobuf', '--struct-only-report',
+    '-Wno-CASEINCOMPLETE'
 ],
              verilator_make_gmake=False,
              make_top_shell=False,
              make_main=False)
 
 test.compile(top_filename='t/t_synth_map_assert_tb.v',
-             verilator_flags2=['--binary', '--top-module', 'tb', '-Wno-MULTIDRIVEN', '--no-assert', mapped])
+             verilator_flags2=['--binary', '--top-module', 'tb', '-Wno-MULTIDRIVEN', '-Wno-CASEINCOMPLETE', '--no-assert', mapped])
 
 test.execute()
 

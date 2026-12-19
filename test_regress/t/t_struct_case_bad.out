@@ -8,8 +8,10 @@
                                    : ... note: In instance 't'
    27 |     unique casez (sel)
       |            ^~~~~
-%Error: t/t_struct_case_bad.v:37:14: 'priority case' is not full: selector value 2'h3 matches no item and there is no default (IEEE 1800-2023 12.5.3)
-                                   : ... note: In instance 't'
-   37 |     priority case (sel)
-      |              ^~~~
+%Warning-STRUCT: case marked priority is not full (selector value 2'h3 matches no item); nothing is assigned on it (CASE at t/t_struct_case_bad.v:36:14)
+%Error: t/t_struct_case_bad.v:35:3: always_comb does not assign 'y_notfull' on every path, so it would need a latch (IEEE 1800-2023 9.2.2.2)
+                                  : ... note: In instance 't'
+                                  : ... Suggest assigning it on every path, or using always_latch
+   35 |   always_comb begin
+      |   ^~~~~~~~~~~
 %Error: Exiting due to

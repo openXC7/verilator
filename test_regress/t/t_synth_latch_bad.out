@@ -1,32 +1,57 @@
-%Error: t/t_synth_latch_bad.v:13:3: combinational always does not assign 'q_star' on every path, so it would need a latch
+%Error: t/t_synth_latch_bad.v:15:3: combinational always does not assign 'q_star' on every path, so it would need a latch
                                   : ... note: In instance 't'
                                   : ... Suggest assigning it on every path, or using always_latch
-   13 |   always @* if (a) q_star = b;
+   15 |   always @* if (a) q_star = b;
       |   ^~~~~~
         ... See the manual at https://verilator.org/verilator_doc.html?v=latest for more assistance.
-%Error: t/t_synth_latch_bad.v:14:3: combinational always does not assign 'q_list' on every path, so it would need a latch
+%Error: t/t_synth_latch_bad.v:16:3: combinational always does not assign 'q_list' on every path, so it would need a latch
                                   : ... note: In instance 't'
                                   : ... Suggest assigning it on every path, or using always_latch
-   14 |   always @(a or b) if (a) q_list = b;
+   16 |   always @(a or b) if (a) q_list = b;
       |   ^~~~~~
-%Error: t/t_synth_latch_bad.v:15:3: combinational always does not assign 'q_case' on every path, so it would need a latch
+%Error: t/t_synth_latch_bad.v:17:3: combinational always does not assign 'q_case' on every path, so it would need a latch
                                   : ... note: In instance 't'
                                   : ... Suggest assigning it on every path, or using always_latch
-   15 |   always @* case (s)
+   17 |   always @* case (s)
       |   ^~~~~~
-%Error: t/t_synth_latch_bad.v:19:3: always_comb does not assign 'q_comb' on every path, so it would need a latch (IEEE 1800-2023 9.2.2.2)
+%Error: t/t_synth_latch_bad.v:21:3: always_comb does not assign 'q_comb' on every path, so it would need a latch (IEEE 1800-2023 9.2.2.2)
                                   : ... note: In instance 't'
                                   : ... Suggest assigning it on every path, or using always_latch
-   19 |   always_comb if (a) q_comb = b;
+   21 |   always_comb if (a) q_comb = b;
       |   ^~~~~~~~~~~
-%Error: t/t_synth_latch_bad.v:21:3: combinational always does not assign 'tmp' on every path, so it would need a latch
+%Error: t/t_synth_latch_bad.v:49:15: assign feeds 'q_fb' back to itself on some path, which is a latch
+                                   : ... note: In instance 't'
+                                   : ... Suggest using always_latch
+   49 |   assign q_fb = a ? b : q_fb;
+      |               ^
+%Error: t/t_synth_latch_bad.v:51:21: assign feeds 'q_bit[0 +: 1]' back to itself on some path, which is a latch
+                                   : ... note: In instance 't'
+                                   : ... Suggest using always_latch
+   51 |     assign q_bit[i] = s[i] ? b : q_bit[i];
+      |                     ^
+%Error: t/t_synth_latch_bad.v:51:21: assign feeds 'q_bit[1 +: 1]' back to itself on some path, which is a latch
+                                   : ... note: In instance 't'
+                                   : ... Suggest using always_latch
+   51 |     assign q_bit[i] = s[i] ? b : q_bit[i];
+      |                     ^
+%Error: t/t_synth_latch_bad.v:23:3: combinational always does not assign 'tmp' on every path, so it would need a latch
                                   : ... note: In instance 't'
                                   : ... Suggest assigning it on every path, or using always_latch
-   21 |   always @* begin : blk_local
+   23 |   always @* begin : blk_local
       |   ^~~~~~
-%Error: t/t_synth_latch_bad.v:26:3: always_comb does not assign 'held' on every path, so it would need a latch (IEEE 1800-2023 9.2.2.2)
+%Error: t/t_synth_latch_bad.v:28:3: always_comb does not assign 'held' on every path, so it would need a latch (IEEE 1800-2023 9.2.2.2)
                                   : ... note: In instance 't'
                                   : ... Suggest assigning it on every path, or using always_latch
-   26 |   always_comb begin
+   28 |   always_comb begin
       |   ^~~~~~~~~~~
+%Error: t/t_synth_latch_bad.v:39:9: 'tmp' of a static function or task is read where it is not assigned, so it would need a latch to hold its value from an earlier call
+                                  : ... note: In instance 't'
+                                  : ... Suggest assigning it on every path, or making the function automatic
+   39 |     reg tmp;
+      |         ^~~
+%Error: t/t_synth_latch_bad.v:44:12: 'f_ret' of a static function or task is read where it is not assigned, so it would need a latch to hold its value from an earlier call
+                                   : ... note: In instance 't'
+                                   : ... Suggest assigning it on every path, or making the function automatic
+   44 |   function f_ret(input x, input y);
+      |            ^~~~~
 %Error: Exiting due to

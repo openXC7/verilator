@@ -41,8 +41,8 @@ module t (
   // A real latch
   always_latch if (en) y_latch = a;
 
-  // always @* that misses a path infers a latch
-  always @* if (en) y_star = b;
+  // Another (in an always @* it would be an error)
+  always_latch if (en) y_star = b;
 
   // always_latch assigning on every path is combinational
   always_latch y_comb_in_latch = en ? a : b;

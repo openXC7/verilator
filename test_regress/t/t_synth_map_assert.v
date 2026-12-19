@@ -16,7 +16,8 @@
 
 module `TOP (input clk, input rst_n, input a, input b, input c, input [1:0] s,
   output logic q_unique, output logic [1:0] q_unique0, output logic [1:0] q_priority,
-  output logic [1:0] q_hold, output logic [1:0] q_latch, output logic q_ff);
+  output logic [1:0] q_hold, output logic [1:0] q_latch, output logic q_ff,
+  output logic [1:0] q_case);
 
   always_comb begin
     `UNIQUE if (a && b) q_unique = 1'b1;
@@ -40,6 +41,15 @@ module `TOP (input clk, input rst_n, input a, input b, input c, input [1:0] s,
       `UNIQUE0 if (s == 2'd1) q_hold <= {a, b};
       else if (s == 2'd2) q_hold <= {b, c};
     end
+  end
+  // not full, but nothing is held: a value that matches no item keeps the one from before
+  always_comb begin
+    q_case = {c, a};
+    `UNIQUE case (s)
+      2'd0: q_case = 2'd1;
+      2'd1: q_case = {a, b};
+      2'd2: q_case = 2'd2;
+    endcase
   end
   // the one place a latch is meant
   always_latch begin

@@ -18,9 +18,8 @@ test.compile(verilator_flags2=['--struct-only-output', netlist],
              make_top_shell=False,
              make_main=False)
 
-# Two latches: always_latch with a hold, and the incomplete always @*
+# Two latches, both in an always_latch
 test.file_grep_count(netlist, r'latch_en ', 2)
-test.file_grep(netlist, r'latch inferred for y_star')
 test.file_grep(netlist, r'always_latch assigns y_comb_in_latch on every path')
 # The unreachable default value never reaches the netlist
 test.file_grep_not(netlist, r"8'hee")

@@ -89,20 +89,23 @@ module tb;
   wire [1:0] q_hold_m, q_hold_r;
   wire [1:0] q_latch_m, q_latch_r;
   wire q_ff_m, q_ff_r;
+  wire [1:0] q_case_m, q_case_r;
   t dut(.clk(clk), .rst_n(rst_n), .a(a), .b(b), .c(c), .s(s),
     .q_unique(q_unique_m),
     .q_unique0(q_unique0_m),
     .q_priority(q_priority_m),
     .q_hold(q_hold_m),
     .q_latch(q_latch_m),
-    .q_ff(q_ff_m));
+    .q_ff(q_ff_m),
+    .q_case(q_case_m));
   ref_t refm(.clk(clk), .rst_n(rst_n), .a(a), .b(b), .c(c), .s(s),
     .q_unique(q_unique_r),
     .q_unique0(q_unique0_r),
     .q_priority(q_priority_r),
     .q_hold(q_hold_r),
     .q_latch(q_latch_r),
-    .q_ff(q_ff_r));
+    .q_ff(q_ff_r),
+    .q_case(q_case_r));
   task check;
     if (q_unique_m !== q_unique_r) begin
       $write("%%Error: %0t: q_unique netlist %h source %h\n", $time, q_unique_m, q_unique_r);
@@ -122,6 +125,10 @@ module tb;
     end
     if (q_latch_m !== q_latch_r) begin
       $write("%%Error: %0t: q_latch netlist %h source %h\n", $time, q_latch_m, q_latch_r);
+      $stop;
+    end
+    if (q_case_m !== q_case_r) begin
+      $write("%%Error: %0t: q_case netlist %h source %h\n", $time, q_case_m, q_case_r);
       $stop;
     end
     if (q_ff_m !== q_ff_r) begin
