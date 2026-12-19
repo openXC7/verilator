@@ -414,8 +414,13 @@ class ConstraintExprVisitor final : public VNVisitor {
         if (const AstVarRef* const refp = VN_CAST(nodep, VarRef)) {
             return new AstConst{fl, AstConst::String{}, refp->name()};
         }
-
-        // Empty if not rooted in a variable, as under an unsupported MemberRef reported below
+        if (VN_IS(nodep, MemberRef)) {
+            nodep->v3warn(CONSTRAINTIGN,
+                          "Unsupported: Solve..before with nested array element access in "
+                          "global constraint, statement has no effect");
+            return new AstConst{fl, AstConst::String{}, ""};
+        }
+        // Empty if not rooted in a variable, as under an unsupported MemberRef reported above
         const AstNodeExpr* const fromp = getFromp(nodep);
         AstNodeExpr* const namep
             = fromp ? buildNamePrefix(fl, fromp) : new AstConst{fl, AstConst::String{}, ""};
@@ -423,9 +428,6 @@ class ConstraintExprVisitor final : public VNVisitor {
         if (const AstStructSel* const selp = VN_CAST(nodep, StructSel)) {
             return new AstConcatN{fl, namep,
                                   new AstConst{fl, AstConst::String{}, "." + selp->name()}};
-        } else if (VN_IS(nodep, MemberRef)) {
-            nodep->v3warn(E_UNSUPPORTED,
-                          "Unsupported: Nested array element access in global constraint");
         } else if (const AstDynArraySel* const selp = VN_CAST(nodep, DynArraySel)) {
             return newElementNamep(fl, namep, selp->bitp());
         } else if (const AstQueueSel* const selp = VN_CAST(nodep, QueueSel)) {
@@ -2393,10 +2395,13 @@ class ConstraintExprVisitor final : public VNVisitor {
                                     && VN_IS(rangep->rightp(), Const),
                                 nodep, "Unpack array does not have a constant range");
                     staticSize = up->elementsConst();
-                    if (staticSize > 100) {
-                        nodep->v3warn(
-                            CONSTRAINTIGN,
-                            "Unsupported: Unique constraint on static arrays of size > 100");
+                    if (static_cast<int>(staticSize) > v3Global.opt.constraintArrayLimit()) {
+                        varRefp->v3warn(CONSTRAINTIGN,
+                                        "Unique constraint on static array " + varp->prettyNameQ()
+                                            + " ignored (array size " + std::to_string(staticSize)
+                                            + " exceeds --constraint-array-limit of "
+                                            + std::to_string(v3Global.opt.constraintArrayLimit())
+                                            + ")");
                         continue;
                     }
                     elemWidth = static_cast<uint64_t>(varp->dtypep()->width());
@@ -3727,22 +3732,18 @@ class SolverSmtLowering final : public V3SolverLowering {
     // Supports both constant and variable weight expressions.
     void lowerDistConstraints(AstTask* taskp, AstNodeConstraintItem* constrItemsp,
                               AstVar* randModeVarp, AstConstraintForeach* foreachp = nullptr) {
-        // When inside a foreach, bucket preamble stmts are stored in foreachp->user3p()
-        // (as a linked list) so visit(AstConstraintForeach*) can inject them into the
-        // real AstForeach body. Outside a foreach, they go directly into taskp. The
-        // variables are always declared in taskp, assigned before use in each iteration.
-        AstNodeStmt* foreachTailp = nullptr;
+        // When inside a foreach, bucket preamble stmts are appended to the list in
+        // foreachp->user3p(), shared by every dist of that foreach, so
+        // visit(AstConstraintForeach*) can inject them into the real AstForeach body.
+        // Outside a foreach, they go directly into taskp. The variables are always
+        // declared in taskp, assigned before use in each iteration.
         auto addStmt = [&](AstNodeStmt* nodep) {
-            if (foreachp) {
-                if (!foreachTailp) {
-                    foreachp->user3p(nodep);
-                    foreachTailp = nodep;
-                } else {
-                    foreachTailp->addNext(nodep);
-                    foreachTailp = nodep;
-                }
-            } else {
+            if (!foreachp) {
                 taskp->addStmtsp(nodep);
+            } else if (AstNode* const preamblep = foreachp->user3p()) {
+                preamblep->addNext(nodep);
+            } else {
+                foreachp->user3p(nodep);
             }
         };
 
