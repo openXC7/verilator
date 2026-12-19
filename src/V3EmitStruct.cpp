@@ -171,6 +171,10 @@ struct SLVal final {
     std::vector<long long> places;
 };
 
+struct ArrayDim final {
+    int size;
+    bool ascending;
+};
 // Memory candidate (sv_memory.memory_info)
 struct SMem final {
     std::string name;
@@ -178,6 +182,7 @@ struct SMem final {
     int dataWidth = 0;
     int addrWidth = 0;
     int lo = 0;  // lowest declared index
+    std::vector<ArrayDim> dims;  // of the array, outermost first
     bool asRegs = false;  // below threshold: one register per element
     bool isPort = false;  // asRegs: a port array, its elements x[k] of the declared array
     std::vector<std::string> regNames;  // asRegs: element wire names
@@ -321,6 +326,8 @@ class StructModule final {
     struct MuxInfo final {
         SExpr sel, in0, in1;
     };
+    // An address of an array of several dimensions -> its index in each, outermost first
+    std::unordered_map<std::string, std::vector<SExpr>> m_flatParts;
     std::unordered_map<std::string, MuxInfo> m_muxes;
     std::unordered_map<std::string, std::vector<SExpr>> m_concats;  // wire -> its parts, MSB first
     // Operator cells already built, by primitive, width and operand text:
@@ -495,14 +502,36 @@ class StructModule final {
         });
         return byCounter || static_cast<int>(constIdx.size()) >= depth;
     }
-    int arrayWriteSites(const AstVar* varp, int depth, bool* twoBlocksp = nullptr) const {
+    static bool inInitialBlock(const AstNode* np) {
+        for (const AstNode* up = parentOf(np); up && !VN_IS(up, NodeModule); up = parentOf(up)) {
+            if (VN_IS(up, Initial) || VN_IS(up, InitialStatic) || VN_IS(up, InitialAutomatic))
+                return true;
+        }
+        return false;
+    }
+    // An array of several dimensions is an array of separate memories when every access to it
+    // has a constant outermost index (see splitBanks); initial blocks don't count
+    bool arrayOfBanks(const AstVar* varp) const {
+        bool banks = true;
+        m_modp->foreach([&](const AstNodeVarRef* rp) {
+            if (!banks || rp->varp() != varp || inInitialBlock(rp)) return;
+            const AstArraySel* const sp = VN_CAST(rp->backp(), ArraySel);
+            if (!sp || sp->fromp() != rp || !VN_IS(sp->bitp(), Const)) banks = false;
+        });
+        return banks;
+    }
+    // The write ports an array needs; with a bank, those to that outermost index only
+    int arrayWriteSites(const AstVar* varp, int depth, bool* twoBlocksp = nullptr,
+                        int bank = -1) const {
         int n = 0;
         std::vector<BranchPath> ports;  // one per write port: the path it is under
         std::vector<const AstNode*> procs;  // and the block it is written in
         m_modp->foreach([&](const AstNodeAssign* ap) {
             const AstNode* lhs = ap->lhsp();
+            const AstConst* outerp = nullptr;
             for (;;) {
                 if (const AstArraySel* const sp = VN_CAST(lhs, ArraySel)) {
+                    outerp = VN_CAST(sp->bitp(), Const);
                     lhs = sp->fromp();
                 } else if (const AstSel* const bp = VN_CAST(lhs, Sel)) {
                     lhs = bp->fromp();
@@ -512,6 +541,7 @@ class StructModule final {
             }
             const AstNodeVarRef* const rp = VN_CAST(lhs, NodeVarRef);
             if (!rp || rp->varp() != varp) return;
+            if (bank >= 0 && (!outerp || outerp->toSInt() != bank)) return;
             bool inLoop = false, initial = false;
             const AstNode* procp = nullptr;
             for (const AstNode* up = parentOf(ap); up && !VN_IS(up, NodeModule);
@@ -918,10 +948,6 @@ private:
 
     // An unpacked type's dimensions, outermost first.  Elements are stored flat, last index
     // fastest.  An ArraySel's index already counts from the dimension's low bound (V3WidthSel)
-    struct ArrayDim final {
-        int size;
-        bool ascending;
-    };
     static std::vector<ArrayDim> arrayDims(const AstNodeDType* dtp) {
         std::vector<ArrayDim> dims;
         const AstNodeDType* d = dtp->skipRefp();
@@ -1001,12 +1027,28 @@ private:
             // or loaded at constant addresses as well as written by the core)
             // is registers, as a small array is, unless it is too big for that
             bool twoBlocks = false;
-            const int ports
-                = bits > MEMORY_THRESHOLD_BITS ? arrayWriteSites(varp, depth, &twoBlocks) : 0;
             const std::vector<ArrayDim> dims = arrayDims(varp->dtypep());
-            if (!varp->isIO() && bits > MEMORY_THRESHOLD_BITS && !drivenByInstance(varp)
+            int ports = 0;
+            int ramBits = bits;  // of one memory
+            if (bits > MEMORY_THRESHOLD_BITS) {
+                if (dims.size() > 1 && dims[0].size > 1 && arrayOfBanks(varp)) {
+                    // each bank a memory of its own: judged by the busiest
+                    ramBits = bits / dims[0].size;
+                    for (int k = 0; k < dims[0].size; ++k) {
+                        bool two = false;
+                        const int n = arrayWriteSites(varp, depth / dims[0].size, &two, k);
+                        if (n > ports) {
+                            ports = n;
+                            twoBlocks = two;
+                        }
+                    }
+                } else {
+                    ports = arrayWriteSites(varp, depth, &twoBlocks);
+                }
+            }
+            if (!varp->isIO() && ramBits > MEMORY_THRESHOLD_BITS && !drivenByInstance(varp)
                 && !arrayCannotBeRam(varp) && (dims.size() < 2 || arrayAddressable(dims))
-                && (bits > REGISTER_ARRAY_MAX_BITS || ports <= 1 || twoBlocks)
+                && (ramBits > REGISTER_ARRAY_MAX_BITS || ports <= 1 || twoBlocks)
                 // read all at once and written as the design runs: registers, unless too big
                 // for that.  (One that is only set in an initial block is a table of constants
                 // -- an LFSR's masks, read in a loop over every bit -- and stays a ROM: as
@@ -1018,6 +1060,7 @@ private:
                 m.depth = depth;
                 m.dataWidth = elemWidth;
                 m.lo = lo;
+                m.dims = dims;
                 m.addrWidth = 1;
                 while ((1 << m.addrWidth) < depth) ++m.addrWidth;
                 m_mems[varp] = m;
@@ -1299,6 +1342,7 @@ private:
         long long steps = 0;
         int depth = 0;
         bool failed = false;
+        bool random = false;  // $random was used, as 0
         const AstNode* lastp = nullptr;  // the node being interpreted (for the give-up report)
         uint64_t fail() {
             failed = true;
@@ -1341,6 +1385,29 @@ private:
             out = cp->num().toString();
             return true;
         }
+        // x[i][j]...: the array and its element, counted flat; -1 when out of range
+        long long elemOf(AstArraySel* ap, const AstVar*& varp) {
+            std::vector<AstNodeExpr*> chain;
+            const AstVarRef* const vp = arrayChain(ap, chain);
+            if (!vp) {
+                failed = true;
+                return -1;
+            }
+            varp = vp->varp();
+            const std::vector<ArrayDim> dims = arrayDims(varp->dtypep());
+            if (dims.size() != chain.size()) {
+                failed = true;
+                return -1;
+            }
+            long long flat = 0;
+            bool inRange = true;
+            for (size_t d = 0; d < dims.size(); ++d) {
+                const uint64_t i = eval(chain[d]);
+                if (i >= static_cast<uint64_t>(dims[d].size)) inRange = false;
+                flat = flat * dims[d].size + static_cast<long long>(i);
+            }
+            return inRange ? flat : -1;
+        }
         uint64_t eval(AstNodeExpr* ep) {
             if (!failed) lastp = ep;
             if (VN_IS(ep, EqN) || VN_IS(ep, NeqN)) {
@@ -1375,7 +1442,12 @@ private:
             }
             if (AstArraySel* const ap = VN_CAST(ep, ArraySel)) {
                 AstVarRef* const vp = VN_CAST(ap->fromp(), VarRef);
-                if (!vp) return fail();
+                if (!vp) {
+                    const AstVar* varp = nullptr;
+                    const long long i = elemOf(ap, varp);
+                    if (failed || i < 0) return 0;
+                    return mask(arrayOf(varp)[i], w);
+                }
                 std::vector<uint64_t>& arr = arrayOf(vp->varp());
                 const long long i = static_cast<long long>(eval(ap->bitp())) - arrayLo(vp->varp());
                 if (i < 0 || i >= static_cast<long long>(arr.size())) return 0;
@@ -1408,6 +1480,12 @@ private:
             if (AstCond* const cp = VN_CAST(ep, Cond))
                 return mask(eval(cp->condp()) ? eval(cp->thenp()) : eval(cp->elsep()), w);
             if (VN_IS(ep, CReset)) return 0;
+            if (const AstRand* const rp = VN_CAST(ep, Rand)) {
+                // Contents that only keep a simulation free of X: 0 is as random as any
+                if (rp->seedp()) return fail();
+                random = true;
+                return 0;
+            }
             if (AstFuncRef* const fp = VN_CAST(ep, FuncRef)) {
                 // a function call: bind the arguments to the formals, run the
                 // body, read the return variable; the callee's variables are
@@ -1522,7 +1600,11 @@ private:
             if (AstArraySel* const ap = VN_CAST(lhsp, ArraySel)) {
                 AstVarRef* const vp = VN_CAST(ap->fromp(), VarRef);
                 if (!vp) {
-                    failed = true;
+                    const AstVar* varp = nullptr;
+                    const long long i = elemOf(ap, varp);
+                    if (failed) return;
+                    if (i >= 0) arrayOf(varp)[i] = mask(val, lhsp->width());
+                    written.insert(varp);
                     return;
                 }
                 std::vector<uint64_t>& arr = arrayOf(vp->varp());
@@ -1557,10 +1639,14 @@ private:
         void assignStmt(AstNodeAssign* ap) {
             if (wideZero(ap)) {
                 const AstNodeExpr* lp = ap->lhsp();
-                if (const AstArraySel* const asp = VN_CAST(lp, ArraySel)) {
+                if (AstArraySel* const asp = VN_CAST(const_cast<AstNodeExpr*>(lp), ArraySel)) {
                     const AstVarRef* const vp = VN_CAST(asp->fromp(), VarRef);
                     if (!vp) {
-                        failed = true;
+                        const AstVar* varp = nullptr;
+                        const long long i = elemOf(asp, varp);
+                        if (failed) return;
+                        if (i >= 0) arrayOf(varp)[i] = 0;
+                        written.insert(varp);
                         return;
                     }
                     const long long i
@@ -1737,6 +1823,7 @@ private:
                           << ev.lastp->typeName() << " " << ev.lastp->fileline()->ascii() << "\n";
             return false;
         }
+        if (ev.random) warnNode(stmtsp, "$random in an initial block taken as 0");
         std::unordered_set<const AstVar*> fromFile;
         for (const auto& rm : ev.readMems) {
             const auto mit = m_mems.find(rm.first);
@@ -3202,6 +3289,107 @@ private:
     static std::string memRdName(const std::string& mem, size_t i) {
         return mem + "_rdata" + std::to_string(i + 1);
     }
+    // An array of memories, `mem[bank][addr]` with a constant bank in every access (one per write
+    // port of a register file, or per way of a cache): one memory each, with the ports that use
+    // it.  Together they would need all of their ports on one memory.  True if `m` was replaced.
+    bool splitBanks(SMem& m, std::vector<SMem*>& mems, std::deque<SMem>& store,
+                    std::unordered_map<std::string, int>& rdUses) {
+        if (m.dims.size() < 2) return false;
+        // how many of the outer indexes are constant in all the accesses
+        size_t n = m.dims.size() - 1;
+        const auto leading = [&](const SExpr& idx) {
+            const auto it = m_flatParts.find(idx.text);
+            if (it == m_flatParts.end()) {
+                n = 0;
+                return;
+            }
+            size_t k = 0;
+            while (k < n && it->second[k].hasVal) ++k;
+            n = k;
+        };
+        for (const SMem::Write& w : m.writes) leading(w.idx);
+        for (const SExpr& r : m.readIdx) leading(r);
+        if (!n) return false;
+        const std::vector<ArrayDim> inner(m.dims.begin() + n, m.dims.end());
+        int depth = 1;
+        for (const ArrayDim& d : inner) depth *= d.size;
+        const int count = m.depth / depth;
+        if (count < 2) return false;
+        std::vector<uint64_t> words;
+        bool img = false;
+        if (m.hasInitWords) {
+            words = m.initWords;
+            img = true;
+        } else if (!m.initFile.empty()) {
+            img = readHexWords(m.initFile, words);
+            if (!img)
+                v3error("memory " << m.name << ": cannot read " << m.initFile
+                                  << " to split it into banks");
+        }
+        // the bank an access is to (-1: out of range), and the address in it
+        const auto place = [&](const SExpr& idx, SExpr& at) {
+            const std::vector<SExpr> parts = m_flatParts.at(idx.text);
+            long long bank = 0;
+            for (size_t d = 0; d < n; ++d) {
+                if (parts[d].val >= static_cast<uint64_t>(m.dims[d].size)) return -1;
+                bank = bank * m.dims[d].size + static_cast<long long>(parts[d].val);
+            }
+            const std::vector<SExpr> rest(parts.begin() + n, parts.end());
+            at = rest.size() > 1 ? arrayFlatIndex(inner, rest) : rest[0];
+            return static_cast<int>(bank);
+        };
+        std::vector<SMem*> banks;
+        for (int k = 0; k < count; ++k) {
+            store.emplace_back();
+            SMem& b = store.back();
+            b.name = m.name + "_bank" + std::to_string(k);
+            b.depth = depth;
+            b.dataWidth = m.dataWidth;
+            b.addrWidth = 1;
+            while ((1 << b.addrWidth) < depth) ++b.addrWidth;
+            b.dims = inner;
+            if (img) {
+                b.hasInitWords = true;
+                b.initWords.assign(depth, 0);
+                for (int i = 0; i < depth; ++i) {
+                    const size_t at = static_cast<size_t>(k) * depth + i;
+                    if (at < words.size()) b.initWords[i] = words[at];
+                }
+            }
+            banks.push_back(&b);
+        }
+        for (const SMem::Write& w : m.writes) {
+            SMem::Write x = w;
+            const int k = place(w.idx, x.idx);
+            if (k < 0) continue;
+            banks[k]->writes.push_back(x);
+            banks[k]->anyWrite = true;
+            banks[k]->clk = w.clk;
+        }
+        for (size_t i = 0; i < m.readIdx.size(); ++i) {
+            const std::string rd = memRdName(m.name, i);
+            SExpr at;
+            const int k = place(m.readIdx[i], at);
+            declWire(rd, m.dataWidth);
+            const bool sync = i < m.sync.size() && m.sync[i].used;
+            if (k < 0) {
+                errMsg("memory " + m.name + ": read of an element it does not have");
+                continue;
+            }
+            SMem& b = *banks[k];
+            b.readIdx.push_back(at);
+            b.sync.push_back(sync ? m.sync[i] : SMem::SyncRead{});
+            if (sync && b.clk.text.empty()) b.clk = m.sync[i].clk;
+            // Dead, and dropped, when the read is absorbed by its output register
+            const std::string bankRd = memRdName(b.name, b.readIdx.size() - 1);
+            SExpr e = identExpr(bankRd, m.dataWidth);
+            e.refs = {bankRd};
+            addAssign(rd, e);
+            rdUses[bankRd] = rdUses[rd];
+        }
+        for (SMem* const bp : banks) mems.push_back(bp);
+        return true;
+    }
     // A memory written in parts (byte lanes) becomes one memory per lane:
     // the boundaries of every write, each lane with its slice of each write
     // that covers it and of the initial image, and the read ports put back
@@ -3743,6 +3931,7 @@ private:
         e.width = total;
         const SExpr w = newWire(total);
         addAssign(w.text, e);
+        m_flatParts[w.text] = idx;
         return w;
     }
     // The elements of an array-valued expression, flat.  False if it isn't one this can take apart
@@ -6570,6 +6759,7 @@ private:
         std::deque<SMem> laneStore;  // lanes split off below; must outlive the loop
         for (size_t mi = 0; mi < mems.size(); ++mi) {
             SMem& m = *mems[mi];
+            if (splitBanks(m, mems, laneStore, rdUses)) continue;
             if (splitLanes(m, mems, laneStore, rdUses)) continue;
             registeredAddressReads(m, rdUses);
             const size_t nr = m.readIdx.size();
@@ -7519,6 +7709,226 @@ std::string V3EmitStruct::emitString() {
 
 namespace {
 
+// A memory whose words are a packed dimension, `logic [31:0][63:0] mem` or, with unpacked
+// dimensions outside, `logic [31:0][63:0] mem[2]`: the packed dimension becomes the innermost
+// unpacked one, and each select of a word an array select, so that it is found to be a memory
+// like any other.  Only a variable used as a RAM is changed: every access is to one word or part
+// of one, every write is clocked, and (initial blocks aside) every address is a signal.
+class StructPackedWords final {
+    static constexpr int MIN_BITS = 128;  // as StructModule's MEMORY_THRESHOLD_BITS
+
+    struct Use final {
+        AstSel* selp;  // the select of (part of) a word
+        AstNodeExpr* idxp;  // its word index, or null when constant:
+        int word;  // that index
+        int offset;  // of the part selected, in the word
+    };
+    struct Cand final {
+        int words = 0;
+        int width = 0;  // of a word
+        bool ok = true;
+        bool written = false;
+        std::vector<Use> uses;
+    };
+    std::unordered_map<const AstVar*, Cand> m_cands;
+
+    static AstNode* parentOf(AstNode* np) {
+        while (np->backp() && np->backp()->nextp() == np) np = np->backp();
+        return np->backp();
+    }
+    static const AstPackArrayDType* wordsOf(const AstVar* varp, int& depth) {
+        depth = 1;
+        const AstNodeDType* d = varp->dtypep()->skipRefp();
+        while (const AstUnpackArrayDType* const ap = VN_CAST(d, UnpackArrayDType)) {
+            depth *= ap->elementsConst();
+            d = ap->subDTypep()->skipRefp();
+        }
+        return VN_CAST(d, PackArrayDType);
+    }
+    static bool constOf(const AstNodeExpr* ep, int& v) {
+        const AstConst* const cp = VN_CAST(ep, Const);
+        if (!cp || cp->num().isFourState() || cp->num().width() > 64) return false;
+        const uint64_t u = cp->num().toUQuad();
+        if (u > (1U << 30)) return false;
+        v = static_cast<int>(u);
+        return true;
+    }
+    // Take a bit offset apart as idx * width + offset, the forms V3WidthSel and V3Const give it
+    static bool split(AstNodeExpr* ep, const Cand& c, Use& use) {
+        int k;
+        if (constOf(ep, k)) {
+            use.word = k / c.width;
+            use.offset += k % c.width;
+            return use.word < c.words;
+        }
+        if (AstExtend* const xp = VN_CAST(ep, Extend)) return split(xp->lhsp(), c, use);
+        if (AstSel* const sp = VN_CAST(ep, Sel)) {  // the low bits, all that reach the array
+            if (!constOf(sp->lsbp(), k) || k) return false;
+            const int w = sp->widthConst();
+            if (w < 31 && (1LL << w) < static_cast<long long>(c.words) * c.width) return false;
+            return split(sp->fromp(), c, use);
+        }
+        if (AstAdd* const ap = VN_CAST(ep, Add)) {
+            const bool left = constOf(ap->lhsp(), k);
+            if ((!left && !constOf(ap->rhsp(), k)) || k >= c.width) return false;
+            use.offset += k;
+            return split(left ? ap->rhsp() : ap->lhsp(), c, use);
+        }
+        if (AstConcat* const cp = VN_CAST(ep, Concat)) {
+            if (!constOf(cp->rhsp(), k) || (1LL << cp->rhsp()->width()) != c.width) return false;
+            use.offset += k;
+            use.idxp = cp->lhsp();
+        } else if (AstShiftL* const sp = VN_CAST(ep, ShiftL)) {
+            if (!constOf(sp->rhsp(), k) || k > 30 || (1 << k) != c.width) return false;
+            use.idxp = sp->lhsp();
+        } else if (VN_IS(ep, Mul) || VN_IS(ep, MulS)) {
+            AstNodeBiop* const mp = VN_AS(ep, NodeBiop);
+            const bool left = constOf(mp->lhsp(), k);
+            if ((!left && !constOf(mp->rhsp(), k)) || k != c.width) return false;
+            use.idxp = left ? mp->rhsp() : mp->lhsp();
+        } else {
+            return false;
+        }
+        while (AstExtend* const xp = VN_CAST(use.idxp, Extend)) use.idxp = xp->lhsp();
+        return true;
+    }
+    // An index made of loop counters only: the loop visits every word at once
+    static bool countersOnly(const AstNodeExpr* ep) {
+        bool only = true;
+        ep->foreach([&](const AstNodeVarRef* rp) {
+            const AstBasicDType* const bp = VN_CAST(rp->varp()->dtypep()->skipRefp(), BasicDType);
+            const VBasicDTypeKwd k = bp ? bp->keyword() : VBasicDTypeKwd{VBasicDTypeKwd::LOGIC};
+            if (!(k == VBasicDTypeKwd::INT || k == VBasicDTypeKwd::INTEGER
+                  || k == VBasicDTypeKwd::LONGINT || k == VBasicDTypeKwd::SHORTINT
+                  || k == VBasicDTypeKwd::BYTE))
+                only = false;
+        });
+        return only;
+    }
+    static bool addUse(AstNodeVarRef* refp, Cand& c) {
+        AstNode* top = refp;
+        const AstNodeDType* d = refp->varp()->dtypep()->skipRefp();
+        while (const AstUnpackArrayDType* const ap = VN_CAST(d, UnpackArrayDType)) {
+            AstArraySel* const sp = VN_CAST(top->backp(), ArraySel);
+            if (!sp || sp->fromp() != top) return false;
+            top = sp;
+            d = ap->subDTypep()->skipRefp();
+        }
+        AstSel* const selp = VN_CAST(top->backp(), Sel);
+        if (!selp || selp->fromp() != top) return false;
+        Use use{selp, nullptr, 0, 0};
+        if (!split(selp->lsbp(), c, use) || use.offset + selp->widthConst() > c.width)
+            return false;
+        bool initial = false, inLoop = false, clocked = false;
+        for (AstNode* up = parentOf(selp); up && !VN_IS(up, NodeModule); up = parentOf(up)) {
+            if (VN_IS(up, NodeFTask)) return false;  // run from who knows where
+            if (VN_IS(up, Loop)) inLoop = true;
+            if (VN_IS(up, Initial) || VN_IS(up, InitialStatic) || VN_IS(up, InitialAutomatic))
+                initial = true;
+            if (const AstAlways* const ap = VN_CAST(up, Always)) {
+                for (const AstSenItem* ip = ap->sentreep() ? ap->sentreep()->sensesp() : nullptr;
+                     ip; ip = VN_AS(ip->nextp(), SenItem)) {
+                    if (ip->edgeType() == VEdgeType::ET_POSEDGE
+                        || ip->edgeType() == VEdgeType::ET_NEGEDGE)
+                        clocked = true;
+                }
+            }
+        }
+        if (!initial) {
+            if (!use.idxp || countersOnly(use.idxp)) return false;
+            if (refp->access().isWriteOrRW()) {
+                if (!clocked || inLoop) return false;
+                c.written = true;
+            }
+        }
+        c.uses.push_back(use);
+        return true;
+    }
+    static AstNodeDType* nested(FileLine* fl, const AstNodeDType* outerp, AstNodeDType* wordp,
+                                int words) {
+        outerp = outerp->skipRefp();
+        AstNodeDType* subp = wordp;
+        VNumRange range{0, words - 1};
+        if (const AstUnpackArrayDType* const ap = VN_CAST(outerp, UnpackArrayDType)) {
+            subp = nested(fl, ap->subDTypep(), wordp, words);
+            range = ap->declRange();
+        }
+        AstUnpackArrayDType* const newp
+            = new AstUnpackArrayDType{fl, subp, new AstRange{fl, range}};
+        v3Global.rootp()->typeTablep()->addTypesp(newp);
+        return newp;
+    }
+    static void convert(AstVar* varp, const Cand& c) {
+        int depth;
+        AstNodeDType* const wordp = wordsOf(varp, depth)->subDTypep();
+        varp->dtypep(nested(varp->fileline(), varp->dtypep(), wordp, c.words));
+        for (const Use& use : c.uses) {
+            FileLine* const fl = use.selp->fileline();
+            AstNodeExpr* const idxp = use.idxp ? use.idxp->cloneTree(false)
+                                               : new AstConst{fl, static_cast<uint32_t>(use.word)};
+            AstNodeExpr* const basep = use.selp->fromp()->unlinkFrBack();
+            std::vector<AstArraySel*> chain;  // innermost dimension first
+            AstNodeExpr* ep = basep;
+            while (AstArraySel* const ap = VN_CAST(ep, ArraySel)) {
+                chain.push_back(ap);
+                ep = ap->fromp();
+            }
+            AstNodeDType* dtp = varp->dtypep();
+            ep->dtypep(dtp);
+            for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+                dtp = VN_AS(dtp->skipRefp(), UnpackArrayDType)->subDTypep();
+                (*it)->dtypep(dtp);
+            }
+            AstNodeExpr* newp = new AstArraySel{fl, basep, idxp};
+            const int w = use.selp->widthConst();
+            if (w != c.width) newp = new AstSel{fl, newp, use.offset, w};
+            newp->dtypeFrom(use.selp);
+            use.selp->replaceWith(newp);
+            VL_DO_DANGLING(use.selp->deleteTree(), use.selp);
+        }
+    }
+
+public:
+    explicit StructPackedWords(AstNetlist* netlistp) {
+        std::unordered_set<const AstVar*> outside;  // reached from another module
+        netlistp->foreach([&](const AstVarXRef* rp) { outside.insert(rp->varp()); });
+        for (AstNodeModule* modp = netlistp->modulesp(); modp;
+             modp = VN_AS(modp->nextp(), NodeModule)) {
+            if (!VN_IS(modp, Module) || modp->dead()) continue;
+            m_cands.clear();
+            std::vector<AstVar*> order;
+            modp->foreach([&](AstVar* varp) {
+                if (varp->isIO() || varp->isParam() || varp->isGenVar() || varp->isFuncLocal()
+                    || varp->isFuncReturn() || varp->valuep() || outside.count(varp)
+                    || !varp->dtypep())
+                    return;
+                int depth;
+                const AstPackArrayDType* const packp = wordsOf(varp, depth);
+                if (!packp) return;
+                Cand c;
+                c.words = packp->elementsConst();
+                c.width = packp->subDTypep()->width();
+                if (c.words < 2 || c.width < 2
+                    || static_cast<long long>(depth) * c.words * c.width <= MIN_BITS)
+                    return;
+                // the word index goes below any outer ones in the address
+                if (depth > 1 && (c.words & (c.words - 1))) return;
+                m_cands.emplace(varp, c);
+                order.push_back(varp);
+            });
+            if (order.empty()) continue;
+            modp->foreach([&](AstNodeVarRef* refp) {
+                const auto it = m_cands.find(refp->varp());
+                if (it != m_cands.end() && it->second.ok) it->second.ok = addUse(refp, it->second);
+            });
+            for (AstVar* const varp : order) {
+                const Cand& c = m_cands.at(varp);
+                if (c.ok && c.written) convert(varp, c);
+            }
+        }
+    }
+};
+
 class StructIfaceLower final {
     struct Exp final {
         std::map<std::string, AstVar*> sig;  // signal name -> lowered var
@@ -7767,6 +8177,7 @@ static void emitStructTo(std::ostream& os) {
     if (!s_ifaceLowered) {
         s_ifaceLowered = true;
         StructIfaceLower{v3Global.rootp()};
+        StructPackedWords{v3Global.rootp()};
     }
     const bool xilinx = v3Global.opt.structOnlyXilinxRtl();
     if (xilinx) {
