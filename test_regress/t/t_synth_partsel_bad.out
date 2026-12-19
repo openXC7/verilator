@@ -3,4 +3,6 @@
     9 |   always @(posedge clk) mem[i][j*4+:4] <= d;
       |                               ^
         ... See the manual at https://verilator.org/verilator_doc.html?v=latest for more assistance.
+%Warning-STRUCT: memory 'mem' is never written and has no loadable $readmemh image; its reads are all 0
+%Warning-STRUCT: memory mem is never written and has no image; reads are 0
 %Error: Exiting due to

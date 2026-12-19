@@ -156,6 +156,7 @@ struct SLVal final {
     // Memory element write (big memory)
     const AstVar* memVarp = nullptr;
     SExpr idx;
+    AstSel* elemSelp = nullptr;  // memDynamic: a part of the element at a variable offset
     int memLo = 0, memW = 0;  // memVarp: bits [memLo +: memW] of the element (memW 0: all of it)
     bool memDynamic = false;  // small array with dynamic index
     const AstVar* memSmallVarp = nullptr;
@@ -328,6 +329,7 @@ class StructModule final {
     };
     // An address of an array of several dimensions -> its index in each, outermost first
     std::unordered_map<std::string, std::vector<SExpr>> m_flatParts;
+    std::unordered_map<std::string, std::string> m_paramText;  // parameter -> its value
     std::unordered_map<std::string, MuxInfo> m_muxes;
     std::unordered_map<std::string, std::vector<SExpr>> m_concats;  // wire -> its parts, MSB first
     // Operator cells already built, by primitive, width and operand text:
@@ -1002,6 +1004,8 @@ private:
             d.isParam = true;
             if (const AstConst* const cp = VN_CAST(varp->valuep(), Const)) {
                 d.paramValue = cp->num().ascii(true, true);
+                if (cp->num().isNumber() && cp->num().width() > 64)
+                    m_paramText[name] = d.paramValue;
             } else {
                 return;  // non-constant parameter (type / unresolved) - nothing to emit
             }
@@ -3619,10 +3623,62 @@ private:
         w = std::atoi(key.c_str() + p + 2);
         return w > 0;
     }
+    // Bits [lo +: w] of a constant too wide for its value to be kept (over 64 bits), from its
+    // text or, when v is a parameter's name, the parameter's: a field of a configuration
+    // struct (the bound of a loop, say) is as constant as the struct
+    bool wideConstSlice(const SExpr& v, int lo, int w, SExpr& out) const {
+        const std::string* textp = &v.text;
+        if (!v.isConst) {
+            const auto it = m_paramText.find(v.text);
+            if (it == m_paramText.end()) return false;
+            textp = &it->second;
+        } else if (v.hasVal) {
+            return false;
+        }
+        const std::string& t = *textp;
+        size_t p = t.find('\'');
+        if (p == std::string::npos) return false;
+        ++p;
+        if (p < t.size() && t[p] == 's') ++p;
+        // in binary when some of its bits are x, which are 0 here as in lowerConst
+        if (p >= t.size() || (t[p] != 'h' && t[p] != 'b')) return false;
+        const int per = t[p] == 'h' ? 4 : 1;  // bits a digit
+        const size_t first = p + 1;
+        const auto bit = [&](int b) {
+            const size_t fromEnd = static_cast<size_t>(b / per) + 1;
+            if (b < 0 || fromEnd > t.size() - first) return 0;  // leading zeros are not written
+            const char c = t[t.size() - fromEnd];
+            if (!std::isxdigit(static_cast<unsigned char>(c))) return 0;
+            const int d = std::isdigit(static_cast<unsigned char>(c)) ? c - '0'
+                                                                      : std::tolower(c) - 'a' + 10;
+            return (d >> (b % per)) & 1;
+        };
+        if (w <= 64) {
+            uint64_t val = 0;
+            for (int i = 0; i < w; ++i) val |= static_cast<uint64_t>(bit(lo + i)) << i;
+            out = constExpr(val, w);
+            return true;
+        }
+        out = SExpr{};
+        out.isConst = true;
+        out.width = w;
+        out.text = std::to_string(w) + "'h";
+        for (int d = (w + 3) / 4 - 1; d >= 0; --d) {
+            int v4 = 0;
+            for (int i = 0; i < 4; ++i)
+                if (d * 4 + i < w) v4 |= bit(lo + d * 4 + i) << i;
+            out.text += "0123456789abcdef"[v4];
+        }
+        return true;
+    }
     // bits [lo+:w] of a value (which may need materialising)
     SExpr sliceOf(const SExpr& v, int lo, int w) {
         if (v.hasVal) return constExpr(maskTo(v.val >> lo, w), w);
         if (lo == 0 && w == v.width) return v;  // all of it (a scalar has no bit 0 to name)
+        {
+            SExpr c;
+            if (wideConstSlice(v, lo, w, c)) return c;
+        }
         // A literal too wide for its value to be kept (over 64 bits) cannot be
         // sliced in the text (128'h0[127:27] is not Verilog): through a wire
         SExpr m = materialize(v);
@@ -4215,6 +4271,33 @@ private:
             const SExpr idx = lv.dimIdx.empty() ? materialize(lv.idx) : SExpr{};
             const std::vector<ArrayDim> dims = arrayDims(lv.memSmallVarp->dtypep());
             const int w = lv.memW ? lv.memW : m.dataWidth;
+            // what element reg gets if it is the one written
+            const auto written = [&](const std::string& reg, const SExpr& prior) -> SExpr {
+                if (!lv.elemSelp) return rhs;
+                SLVal whole;
+                whole.ok = true;
+                whole.key = reg;
+                whole.text = reg;
+                whole.width = m.dataWidth;
+                const SLVal part = lowerSelOf(whole, lv.elemSelp, env);
+                if (!part.ok) return prior;
+                if (!part.sliceDynamic) {
+                    std::string b;
+                    int lo, pw;
+                    if (part.key != reg && !splitSliceKey(part.key, b, lo, pw)) {
+                        errNode(lv.elemSelp, "part-select write into an array element at an offset"
+                                             " with too many possible values");
+                        return prior;
+                    }
+                }
+                // written on its own, over the value it has now, and read back
+                Env alone;
+                alone.cur[reg] = prior;
+                alone.next[reg] = prior;
+                alone.order.push_back(reg);
+                assignTo(part, rhs, blocking, alone);
+                return materialize(readKey(reg, alone, blocking));
+            };
             for (int k = 0; k < m.depth; ++k) {
                 std::string reg = m.regNames[k];
                 if (lv.memW)
@@ -4239,12 +4322,13 @@ private:
                 e.key = reg;
                 e.text = reg;
                 e.width = w;
-                if (hit.hasVal) {
-                    setKey(e, rhs, blocking, env);
+                if (hit.hasVal && !lv.elemSelp) {
+                    if (hit.val) setKey(e, rhs, blocking, env);
                     continue;
                 }
-                const SExpr prior = readKey(reg, env, blocking ? true : false);
-                const SExpr v = genMux(hit, prior, rhs, w);
+                SExpr prior = readKey(reg, env, blocking ? true : false);
+                if (lv.elemSelp) prior = materialize(prior);
+                const SExpr v = genMux(hit, prior, written(reg, prior), w);
                 setKey(e, v, blocking, env);
             }
             return;
@@ -4809,15 +4893,12 @@ private:
                     return base;
                 }
             }
-            if (base.memDynamic && !base.memW) {
-                // arr[i][lsb +: w] <= d with a constant lsb: those bits of whichever element
-                const SExpr lsbE = lowerExpr(sp->lsbp(), env);
-                if (lsbE.hasVal) {
-                    base.memLo = static_cast<int>(lsbE.val);
-                    base.memW = sp->widthConst();
-                    base.width = base.memW;
-                    return base;
-                }
+            if (base.memDynamic && !base.memW && !base.elemSelp) {
+                // arr[i][lsb +: w] = d with a variable lsb: those bits of each element in turn
+                // (assignTo), as if it were a vector on its own
+                base.elemSelp = sp;
+                base.width = sp->widthConst();
+                return base;
             }
             if (base.memVarp || base.memDynamic) {
                 // never silently: a dropped write turns a RAM into a ROM of zeros
@@ -4825,6 +4906,75 @@ private:
                               " non-constant bit offset is not supported");
                 return lv;
             }
+            return lowerSelOf(base, sp, env);
+        }
+        if (AstArraySel* const ap = VN_CAST(lhsp, ArraySel)) {
+            std::vector<AstNodeExpr*> chain;
+            const AstVarRef* const vp = arrayChain(ap, chain);
+            if (!vp) {
+                errNode(lhsp, "array write through this expression unsupported");
+                return lv;
+            }
+            const std::vector<ArrayDim> dims = arrayDims(vp->varp()->dtypep());
+            if (dims.size() > 1) {
+                if (chain.size() != dims.size()) {
+                    errNode(lhsp, "part of an array used as a single value");
+                    return lv;
+                }
+                std::vector<SExpr> indexes;
+                for (AstNodeExpr* const ip : chain)
+                    indexes.push_back(materialize(lowerExpr(ip, env)));
+                return arrayElemLValue(lhsp, vp->varp(), dims, indexes);
+            }
+            const auto mit = m_mems.find(vp->varp());
+            const SExpr idx = lowerExpr(ap->bitp(), env);
+            if (mit == m_mems.end()) {
+                // Array-typed port: textual element lvalue
+                lv.ok = true;
+                lv.key = varName(vp->varp()) + "[" + idx.text + "]";
+                lv.text = lv.key;
+                lv.width = ap->width();
+                lv.refs = idx.refs;
+                return lv;
+            }
+            SMem& m = mit->second;
+            if (!m.asRegs) {
+                lv.ok = true;
+                lv.memVarp = vp->varp();
+                lv.idx = idx;
+                lv.width = m.dataWidth;
+                lv.key = m.name + "[" + idx.text + "]";
+                lv.text = lv.key;
+                return lv;
+            }
+            if (idx.hasVal) {
+                const int64_t k = static_cast<int64_t>(idx.val);
+                if (k < 0 || k >= m.depth) {
+                    warnNode(lhsp, "constant index out of range for " + m.name);
+                    return lv;
+                }
+                lv.ok = true;
+                lv.key = m.regNames[k];
+                lv.text = lv.key;
+                lv.width = m.dataWidth;
+                return lv;
+            }
+            lv.ok = true;
+            lv.memDynamic = true;
+            lv.memSmallVarp = vp->varp();
+            lv.idx = idx;
+            lv.width = m.dataWidth;
+            lv.key = m.name + "[" + idx.text + "]";
+            lv.text = lv.key;
+            return lv;
+        }
+        errNode(lhsp, "unsupported assignment target");
+        return lv;
+    }
+    // The part-select sp of a vector whose own lvalue is base
+    SLVal lowerSelOf(SLVal base, AstSel* sp, Env& env) {
+        {
+            SLVal lv;
             const int w = sp->widthConst();
             if (!base.sliceDynamic && base.width > 0 && w > 0) {
                 int cmpBits = 0;
@@ -4909,72 +5059,9 @@ private:
             lv.refs = base.refs;
             addRefs(lv.refs, idx.refs);
             warnNode(
-                lhsp,
-                "dynamic part-select write; later reads in this block see the register value");
+                sp, "dynamic part-select write; later reads in this block see the register value");
             return lv;
         }
-        if (AstArraySel* const ap = VN_CAST(lhsp, ArraySel)) {
-            std::vector<AstNodeExpr*> chain;
-            const AstVarRef* const vp = arrayChain(ap, chain);
-            if (!vp) {
-                errNode(lhsp, "array write through this expression unsupported");
-                return lv;
-            }
-            const std::vector<ArrayDim> dims = arrayDims(vp->varp()->dtypep());
-            if (dims.size() > 1) {
-                if (chain.size() != dims.size()) {
-                    errNode(lhsp, "part of an array used as a single value");
-                    return lv;
-                }
-                std::vector<SExpr> indexes;
-                for (AstNodeExpr* const ip : chain)
-                    indexes.push_back(materialize(lowerExpr(ip, env)));
-                return arrayElemLValue(lhsp, vp->varp(), dims, indexes);
-            }
-            const auto mit = m_mems.find(vp->varp());
-            const SExpr idx = lowerExpr(ap->bitp(), env);
-            if (mit == m_mems.end()) {
-                // Array-typed port: textual element lvalue
-                lv.ok = true;
-                lv.key = varName(vp->varp()) + "[" + idx.text + "]";
-                lv.text = lv.key;
-                lv.width = ap->width();
-                lv.refs = idx.refs;
-                return lv;
-            }
-            SMem& m = mit->second;
-            if (!m.asRegs) {
-                lv.ok = true;
-                lv.memVarp = vp->varp();
-                lv.idx = idx;
-                lv.width = m.dataWidth;
-                lv.key = m.name + "[" + idx.text + "]";
-                lv.text = lv.key;
-                return lv;
-            }
-            if (idx.hasVal) {
-                const int64_t k = static_cast<int64_t>(idx.val);
-                if (k < 0 || k >= m.depth) {
-                    warnNode(lhsp, "constant index out of range for " + m.name);
-                    return lv;
-                }
-                lv.ok = true;
-                lv.key = m.regNames[k];
-                lv.text = lv.key;
-                lv.width = m.dataWidth;
-                return lv;
-            }
-            lv.ok = true;
-            lv.memDynamic = true;
-            lv.memSmallVarp = vp->varp();
-            lv.idx = idx;
-            lv.width = m.dataWidth;
-            lv.key = m.name + "[" + idx.text + "]";
-            lv.text = lv.key;
-            return lv;
-        }
-        errNode(lhsp, "unsupported assignment target");
-        return lv;
     }
 
     // ---- if / case ----
@@ -6237,6 +6324,10 @@ private:
             if (base.hasVal) return constExpr(maskTo(base.val >> lsb, w), w);
             if (lsb == 0 && w == base.width)
                 return base;  // whole-width select (e.g. x[0] of a 1-bit x)
+            {
+                SExpr c;
+                if (wideConstSlice(base, lsb, w, c)) return c;
+            }
             if (base.isConst) {
                 const SExpr wb = newWire(base.width);
                 addAssign(wb.text, base);
