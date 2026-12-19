@@ -1,0 +1,16 @@
+%Error: t/t_synth_areset_bad.v:10:3: Synthesis: asynchronous reset 'rst_n' loads 'pc' with a value that is not constant
+                                   : ... note: In instance 't'
+                                   : ... Suggest resetting it to a constant, or assigning it in a block without the reset
+   10 |   always_ff @(posedge clk or negedge rst_n)
+      |   ^~~~~~~~~
+        ... See the manual at https://verilator.org/verilator_doc.html?v=latest for more assistance.
+%Error: t/t_synth_areset_bad.v:14:3: Synthesis: asynchronous reset 'rst_n' loads 'late' with a value that is not constant
+                                   : ... note: In instance 't'
+                                   : ... Suggest resetting it to a constant, or assigning it in a block without the reset
+   14 |   always_ff @(posedge clk or negedge rst_n) begin
+      |   ^~~~~~~~~
+%Error: t/t_synth_areset_bad.v:21:3: Synthesis: asynchronous reset 'rst_n' writes a memory, which has no such reset
+                                   : ... note: In instance 't'
+   21 |   always_ff @(posedge clk or negedge rst_n) begin
+      |   ^~~~~~~~~
+%Error: Exiting due to

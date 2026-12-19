@@ -60,6 +60,7 @@
 #include "V3Os.h"
 
 #include <algorithm>
+#include <array>
 #include <bitset>
 #include <deque>
 #include <fstream>
@@ -348,6 +349,14 @@ class StructModule final {
     bool m_rstNegated = false;  // reset is the ELSE of m_rstRaw (`if (rst_n) ... else <reset>`)
     const AstVar* m_rstVarp = nullptr;
     AstNodeExpr* m_rstCondp = nullptr;
+    // An asynchronously reset block is lowered twice (lowerAsyncReset)
+    bool m_inReset = false;  // the pass with the reset active
+    bool m_trackDefs = false;  // record what addAssign puts on each net in m_wireDefs
+    std::unordered_map<std::string, std::string> m_wireDefs;
+    size_t m_resetGates = 0;  // leading m_pathCond entries that are the reset's own
+    std::vector<std::pair<std::string, const AstAlways*>>
+        m_resetMemWrites;  // made in the reset pass
+    std::set<std::string> m_runMemWrites;  // and in the other one
     std::vector<std::pair<SExpr, bool>> m_pathCond;  // (cond, negated)
     std::vector<const AstJumpBlock*> m_jumpStack;
     std::vector<std::pair<std::string, int>> m_regsInBlock;
@@ -719,6 +728,7 @@ private:
         addRefs(it.reads, lhsRefs);
         it.writes = {rootIdent(lhs)};
         m_items.push_back(it);
+        if (m_trackDefs) m_wireDefs[lhs] = rhs.text;
     }
     static std::string rootIdent(const std::string& lvalText) {
         const size_t p = lvalText.find_first_of("[ ");
@@ -2323,22 +2333,40 @@ private:
             }
             return c;
         }
-        // Two or more edges: async controls are the body-chain signals that
-        // are also edges; the clock is the single remaining edge.
-        std::vector<ResetLink> asyncResets;
-        for (const ResetLink& r : bodyResets) {
+        // Two or more edges: the clock is the one the body never reads, the others
+        // are async controls, each active at the level its edge leads to.  What the
+        // reset arm looks like does not matter here: lowerAsyncReset works out the
+        // values, with loops unrolled and parameters folded.
+        struct AsyncCtl final {
+            const AstVar* varp;
+            bool negedge;
+        };
+        std::vector<AsyncCtl> asyncResets;  // in the order the body tests them
+        const auto addCtl = [&](const AstVar* varp) {
+            for (const AsyncCtl& r : asyncResets)
+                if (r.varp == varp) return;
             for (const auto& e : edges) {
-                if (e.first && e.first == r.varp) {
-                    asyncResets.push_back(r);
-                    break;
+                if (e.first && e.first == varp) {
+                    asyncResets.push_back({varp, e.second});
+                    return;
                 }
             }
+        };
+        for (AstNode* sp = ap->stmtsp(); sp; sp = sp->nextp()) {
+            sp->foreach([&](const AstVarRef* rp) {
+                if (rp->access().isReadOrRW()) addCtl(rp->varp());
+            });
+        }
+        if (asyncResets.size() >= edges.size()) {
+            // the clock is read as data as well: go by what the body tests first
+            asyncResets.clear();
+            for (const ResetLink& r : bodyResets) addCtl(r.varp);
         }
         std::vector<std::pair<const AstVar*, bool>> clocks;
         std::vector<AstNodeExpr*> clockExprs;
         for (size_t i = 0; i < edges.size(); ++i) {
             bool isRst = false;
-            for (const ResetLink& r : asyncResets)
+            for (const AsyncCtl& r : asyncResets)
                 isRst |= edges[i].first && r.varp == edges[i].first;
             if (!isRst) {
                 clocks.push_back(edges[i]);
@@ -2353,8 +2381,7 @@ private:
             c.hasRst = true;
             c.rstAsync = true;
             c.rstVarp = asyncResets[0].varp;
-            c.rstCondp = asyncResets[0].condp;
-            c.rstNegated = asyncResets[0].negated;
+            c.rstNegated = asyncResets[0].negedge;
             for (size_t i = 1; i < asyncResets.size(); ++i) {
                 warn("set/reset FF: secondary async control '" + varName(asyncResets[i].varp)
                      + "' recognised but not wired into the register cell");
@@ -2438,6 +2465,11 @@ private:
             m_clk = cls.clockExprp ? materialize(lowerExpr(cls.clockExprp, env))
                                    : identExpr(varName(cls.clockp), 1);
             m_negedge = cls.negedge;
+            if (cls.hasRst && cls.rstAsync) {
+                lowerAsyncReset(ap, cls);
+                if (m_report) reportRegisters(cls);
+                return;
+            }
             if (cls.hasRst) {
                 m_hasRst = true;
                 m_rstAsync = cls.rstAsync;
@@ -2495,6 +2527,492 @@ private:
         m.clk = m_clk;
         m_deferred.push_back({q, qRefs, d, en, m_clk, width, m_negedge});
         return true;
+    }
+
+    // `if (en) d1; else q` around a register's value: the condition goes to its enable
+    void foldEnable(const std::string& key, SExpr& d, SExpr& en,
+                    std::vector<std::pair<std::string, bool>>& enPath, bool& haveEn) {
+        for (int level = 0; level < 4; ++level) {
+            const auto mit = m_muxes.find(d.text);
+            if (mit == m_muxes.end()) break;
+            SExpr lvlEn;
+            if (mit->second.in0.text == key && (level > 0 || haveEn || mit->second.sel.isIdent)) {
+                lvlEn = mit->second.sel;
+                enPath.emplace_back(mit->second.sel.text, false);
+                d = mit->second.in1;
+            } else if (mit->second.in1.text == key) {
+                // hold in the taken branch: enable is the inverted select
+                lvlEn = materialize(notBit(mit->second.sel));
+                enPath.emplace_back(mit->second.sel.text, true);
+                d = mit->second.in0;
+            } else {
+                break;
+            }
+            en = !haveEn ? lvlEn : materialize(andBits(en, lvlEn));
+            haveEn = true;
+        }
+    }
+    // One register of a clocked block, its reset (if any) already taken out of d
+    void emitRegister(const std::string& key, const std::vector<std::string>& qRefs, SExpr d,
+                      SExpr en, std::vector<std::pair<std::string, bool>> enPath, bool haveEn,
+                      int width, uint64_t resetVal, bool useRst) {
+        // `if (en) q <= d;` -> dff_en with EN; nested holds
+        // (`if (en) if (we) ... else q <= d;`) fold into one enable
+        foldEnable(key, d, en, enPath, haveEn);
+        // A synchronous reset the block's classification did not take as
+        // its reset: one written after the assignments (`q <= x; ...
+        // if (rst) q <= 0;`, Vivado's macc example) or on a condition of
+        // its own.  `q <= c ? K : x` goes on the register's reset pin
+        // (FDRE / FDSE have one for free; a mux costs a LUT per bit).
+        // Inside an enable the reset only fires with it: rst = c & en.
+        // Not when the other arm is a block RAM read, which the read
+        // port absorbs below.
+        SExpr ownRst;
+        bool useOwnRst = false;
+        if (!useRst && !m_rstAsync) {
+            const auto mit = m_muxes.find(d.text);
+            if (mit != m_muxes.end()) {
+                const MuxInfo mx = mit->second;
+                const auto isRead = [&](const SExpr& e) {
+                    if (e.isIdent && m_readPorts.count(e.text)) return true;
+                    const auto it2 = m_muxes.find(e.text);
+                    return it2 != m_muxes.end()
+                           && ((it2->second.in0.isIdent && m_readPorts.count(it2->second.in0.text))
+                               || (it2->second.in1.isIdent
+                                   && m_readPorts.count(it2->second.in1.text)));
+                };
+                if (mx.in1.hasVal && !mx.in0.hasVal && mx.in0.text != key && !isRead(mx.in0)) {
+                    resetVal = mx.in1.val;
+                    ownRst = mx.sel;
+                    d = mx.in0;
+                    useOwnRst = true;
+                } else if (mx.in0.hasVal && !mx.in1.hasVal && mx.in1.text != key
+                           && !isRead(mx.in1)) {
+                    resetVal = mx.in0.val;
+                    ownRst = materialize(notBit(mx.sel));
+                    d = mx.in1;
+                    useOwnRst = true;
+                }
+                if (useOwnRst) {
+                    if (!(en.hasVal && en.val)) ownRst = materialize(andBits(ownRst, en));
+                    useRst = true;
+                }
+            }
+        }
+        // `if (we) q <= wd; else q <= mem[a];` -- a write-first port (LiteX's
+        // L2 cache, LiteEth's buffers).  Nonblocking, mem[a] is the old word,
+        // so the read is a read-first synchronous port with the same enable,
+        // and the other arm goes back outside it from registered copies of
+        // the select and its value.
+        if (!useRst) {
+            const auto mit = m_muxes.find(d.text);
+            const bool isMux = mit != m_muxes.end();
+            const bool rd0
+                = isMux && mit->second.in0.isIdent && m_readPorts.count(mit->second.in0.text);
+            const bool rd1
+                = isMux && mit->second.in1.isIdent && m_readPorts.count(mit->second.in1.text);
+            if (rd0 != rd1) {
+                const SExpr sel = mit->second.sel;
+                const SExpr rd = rd0 ? mit->second.in0 : mit->second.in1;
+                const SExpr other = rd0 ? mit->second.in1 : mit->second.in0;
+                const auto& port = m_readPorts.at(rd.text);
+                SMem& m = m_mems.at(port.first);
+                if (m.sync.size() < m.readIdx.size()) m.sync.resize(m.readIdx.size());
+                SMem::SyncRead& sr = m.sync[port.second];
+                if (!sr.used) {
+                    const std::string raw = sanitizeName(key) + "__rd";
+                    declWire(raw, width);
+                    sr.used = true;
+                    sr.en = en;
+                    sr.path = enPath;
+                    sr.q = raw;
+                    sr.qRefs = {raw};
+                    sr.clk = m_clk;
+                    m.clk = m_clk;
+                    m_deferred.push_back({raw, {raw}, rd, en, m_clk, width, m_negedge});
+                    const SExpr selQ = newWire(1);
+                    genDff(selQ.text, {selQ.text}, sel, en, 1, 0, false);
+                    const SExpr otherQ = newWire(width);
+                    genDff(otherQ.text, {otherQ.text}, other, en, width, 0, false);
+                    SExpr rawE = identExpr(raw, width);
+                    rawE.refs = {raw};
+                    addAssign(key, genMux(selQ, rd0 ? rawE : otherQ, rd0 ? otherQ : rawE, width),
+                              qRefs);
+                    return;
+                }
+            }
+        }
+        // `if (re) q <= {m1[a], m0[a]};`: a register per part, so that each
+        // memory read in it can be its memory's synchronous read port
+        const auto cit = d.isIdent ? m_concats.find(d.text) : m_concats.end();
+        if (!useRst && cit != m_concats.end() && key.find('[') == std::string::npos
+            && std::any_of(cit->second.begin(), cit->second.end(),
+                           [&](const SExpr& p) { return m_readPorts.count(p.text); })) {
+            int lo = width;
+            for (const SExpr& part : cit->second) {
+                lo -= part.width;
+                const std::string sub
+                    = key + "[" + std::to_string(lo) + "+:" + std::to_string(part.width) + "]";
+                if (!absorbSyncRead(sub, keyRefs(sub), part, en, enPath, part.width))
+                    genDff(sub, keyRefs(sub), part, en, part.width, 0, false);
+            }
+            return;
+        }
+        // `if (re) q <= mem[a];` with no reset -> a synchronous read
+        // port whose output register is the BRAM's own
+        if (!useRst && absorbSyncRead(key, qRefs, d, en, enPath, width)) return;
+        genDff(key, qRefs, d, en, width, resetVal, useRst, useOwnRst ? &ownRst : nullptr);
+    }
+
+    //------------------------------------------------------------------
+    // Asynchronous reset
+    //
+    // The block is lowered twice, with the reset tied active and then tied
+    // inactive.  Loops, parameter ifs and calls have been resolved by then, so
+    // the first pass gives each register's reset value whatever the reset arm is
+    // written like, and the second its D and enable.  For each bit:
+    //   reset pass gives a constant       -> the register's reset value
+    //   ... gives the register itself     -> no reset pin, held while in reset
+    //   ... the same as the other pass    -> the reset does not touch it
+    //   ... anything else                 -> an asynchronous load: an error
+
+    enum : int { BIT_UNKNOWN = -1, BIT_HOLD = 2 };  // bit values besides 0 and 1
+
+    // The bits (LSB first) of a value in terms of constants and of q itself: 0, 1,
+    // BIT_HOLD + i for q[i], BIT_UNKNOWN.  Empty when the text is not understood.
+    std::vector<int> valueBits(const std::string& text, const std::string& q) const {
+        if (text.empty()) return {};
+        if (text[0] == '{') {
+            std::vector<std::string> parts;
+            int depth = 0;
+            size_t from = 1;
+            for (size_t i = 0; i < text.size(); ++i) {
+                const char c = text[i];
+                if (c == '{' || c == '[') ++depth;
+                if (c == '}' || c == ']') --depth;
+                if ((c == ',' && depth == 1) || (c == '}' && depth == 0)) {
+                    while (from < i && text[from] == ' ') ++from;
+                    parts.push_back(text.substr(from, i - from));
+                    from = i + 1;
+                    if (depth == 0 && from != text.size()) return {};
+                }
+            }
+            if (parts.size() == 1) {  // {N{x}}
+                const size_t b = parts[0].find('{');
+                if (b != std::string::npos && b > 0) {
+                    const int n = std::atoi(parts[0].c_str());
+                    const std::vector<int> one = valueBits(parts[0].substr(b), q);
+                    std::vector<int> out;
+                    for (int i = 0; i < n; ++i) out.insert(out.end(), one.begin(), one.end());
+                    return out;
+                }
+            }
+            std::vector<int> out;
+            for (auto it = parts.rbegin(); it != parts.rend(); ++it) {
+                const std::vector<int> v = valueBits(*it, q);
+                if (v.empty()) return {};
+                out.insert(out.end(), v.begin(), v.end());
+            }
+            return out;
+        }
+        if (std::isdigit(static_cast<unsigned char>(text[0]))) {
+            const size_t tick = text.find('\'');
+            if (tick == std::string::npos) return {};
+            const size_t width = std::atoi(text.c_str());
+            size_t p = tick + 1;
+            if (p < text.size() && (text[p] == 's' || text[p] == 'S')) ++p;
+            const char radix = p < text.size() ? std::tolower(text[p]) : 0;
+            const std::string digits = text.substr(std::min(p + 1, text.size()));
+            std::vector<int> out;
+            if (radix == 'd') {
+                if (width > 64) return {};
+                const uint64_t v = std::strtoull(digits.c_str(), nullptr, 10);
+                for (size_t i = 0; i < width; ++i) out.push_back((v >> i) & 1);
+                return out;
+            }
+            const int per = radix == 'h' ? 4 : radix == 'b' ? 1 : 0;
+            if (!per || digits.empty()) return {};
+            for (auto it = digits.rbegin(); it != digits.rend(); ++it) {
+                if (*it == '_') continue;
+                if (!std::isxdigit(static_cast<unsigned char>(*it))) return {};
+                const int v = std::isdigit(static_cast<unsigned char>(*it))
+                                  ? *it - '0'
+                                  : std::tolower(*it) - 'a' + 10;
+                for (int i = 0; i < per; ++i) out.push_back((v >> i) & 1);
+            }
+            out.resize(width, 0);
+            return out;
+        }
+        // a net, or a constant select of one
+        std::vector<int> whole;
+        std::string rest;
+        if (text.compare(0, q.size(), q) == 0
+            && (text.size() == q.size() || text[q.size()] == '[')) {
+            rest = text.substr(q.size());
+            const int w = widthOfKey(q);
+            for (int i = 0; i < w; ++i) whole.push_back(BIT_HOLD + i);
+        } else {
+            const std::string name = rootIdent(text);
+            rest = text.substr(name.size());
+            const auto it = m_wireDefs.find(name);
+            if (it != m_wireDefs.end() && it->second != name) whole = valueBits(it->second, q);
+            if (whole.empty()) whole.assign(std::max(1, widthOf(name)), BIT_UNKNOWN);
+        }
+        if (rest.empty()) return whole;
+        if (rest[0] != '[' || rest.find(']') != rest.size() - 1) return {};
+        char* endp = nullptr;
+        const long a = std::strtol(rest.c_str() + 1, &endp, 10);
+        if (endp == rest.c_str() + 1) return {};
+        long lo = a, w = 1;
+        if (endp[0] == ':') {
+            lo = std::strtol(endp + 1, nullptr, 10);
+            w = a - lo + 1;
+        } else if (endp[0] == '+' && endp[1] == ':') {
+            w = std::strtol(endp + 2, nullptr, 10);
+        }
+        if (lo < 0 || w < 1 || static_cast<size_t>(lo + w) > whole.size()) return {};
+        return std::vector<int>(whole.begin() + lo, whole.begin() + lo + w);
+    }
+
+    // What one pass gives a variable: a value for all of it, for slices of it, or both
+    struct PassValue final {
+        bool hasWhole = false;
+        SExpr whole;
+        std::map<std::pair<int, int>, SExpr> slices;  // (lo, width) -> value
+        bool any() const { return hasWhole || !slices.empty(); }
+    };
+    // The variable (or element of a port array) a key is of, and which bits
+    bool keyBase(const std::string& key, std::string& base, int& lo, int& w) const {
+        if (splitSliceKey(key, base, lo, w) || splitPortElemSlice(key, base, lo, w)) return true;
+        base = key;
+        return false;
+    }
+    void collectPass(const Env& env, size_t pass, std::vector<std::string>& order,
+                     std::map<std::string, std::array<PassValue, 2>>& vars) {
+        for (const std::string& key : env.order) {
+            const auto it = env.next.find(key);
+            if (it == env.next.end()) continue;
+            std::string base;
+            int lo = 0, w = 0;
+            const bool slice = keyBase(key, base, lo, w);
+            if (!vars.count(base)) order.push_back(base);
+            PassValue& pv = vars[base][pass];
+            if (slice) {
+                pv.slices[{lo, w}] = it->second;
+            } else {
+                pv.hasWhole = true;
+                pv.whole = it->second;
+            }
+        }
+    }
+    // A variable's whole value after a pass: its slices on top of the rest, which holds
+    SExpr passWhole(const PassValue& pv, const std::string& base, int width) {
+        SExpr whole = pv.whole;
+        if (!pv.hasWhole) {
+            whole = identExpr(base, width);
+            whole.isIdent = base.find('[') == std::string::npos;
+            whole.refs = {rootIdent(base)};
+        }
+        if (pv.slices.empty()) return whole;
+        whole = materialize(whole);
+        SExpr e;
+        e.width = width;
+        int pos = 0;
+        const auto add = [&](const SExpr& v) {
+            e.text = e.text.empty() ? v.text : v.text + ", " + e.text;
+            addRefs(e.refs, v.refs);
+        };
+        for (const auto& sl : pv.slices) {  // ascending, never overlapping (setKey)
+            const int lo = sl.first.first;
+            if (lo > pos) add(sliceOf(whole, pos, lo - pos));
+            add(materialize(sl.second));
+            pos = lo + sl.first.second;
+        }
+        if (pos < width) add(sliceOf(whole, pos, width - pos));
+        e.text = "{" + e.text + "}";
+        return materialize(e);
+    }
+    static std::string sliceText(const std::string& base, int lo, int w) {
+        return base + "[" + std::to_string(lo) + "+:" + std::to_string(w) + "]";
+    }
+
+    // Registers for base[lo +: w], or all of it: d is the value with the reset inactive
+    // and r with it active, both w bits (null: that pass leaves it alone)
+    void emitAsyncRegister(const std::string& base, int baseWidth, int lo, int w, const SExpr* dp,
+                           const SExpr* rp) {
+        const bool all = lo == 0 && w == baseWidth;
+        const std::string key = all ? base : sliceText(base, lo, w);
+        SExpr held = identExpr(key, w);
+        held.isIdent = key.find('[') == std::string::npos;
+        held.refs = {rootIdent(key)};
+        const SExpr dv = dp ? *dp : held;
+        std::vector<int> bits(w, BIT_HOLD);
+        if (rp) {
+            bits = valueBits(rp->text, base);
+            if (bits.size() != static_cast<size_t>(w)) bits.assign(w, BIT_UNKNOWN);
+            for (int i = 0; i < w; ++i) {
+                if (bits[i] >= BIT_HOLD)
+                    bits[i] = bits[i] == BIT_HOLD + lo + i ? BIT_HOLD : BIT_UNKNOWN;
+            }
+        }
+        const std::vector<std::string> qRefs = keyRefs(key);
+        if (std::count(bits.begin(), bits.end(), BIT_UNKNOWN)) {
+            if (!(rp && dp && rp->text == dp->text) && !m_procLocalNames.count(rootIdent(base))) {
+                m_alwaysp->v3error("Synthesis: asynchronous reset '"
+                                   << varName(m_rstVarp) << "' loads '" << key
+                                   << "' with a value that is not constant\n"
+                                   << m_alwaysp->warnMore()
+                                   << "... Suggest resetting it to a constant, or assigning it"
+                                      " in a block without the reset");
+            }
+            // the same with or without the reset: a register that has none
+            emitRegister(key, qRefs, dv, constExpr(1, 1), {}, false, w, 0, false);
+            return;
+        }
+        // Runs of bits that are all reset or all held, at most 64 (RESET_VAL's size) each
+        struct Run final {
+            int lo, w;
+            bool held;
+            uint64_t val;
+        };
+        std::vector<Run> runs;
+        for (int i = 0; i < w; ++i) {
+            const bool h = bits[i] == BIT_HOLD;
+            if (runs.empty() || runs.back().held != h || (!h && runs.back().w == 64))
+                runs.push_back({i, 0, h, 0});
+            Run& run = runs.back();
+            if (!h && bits[i]) run.val |= 1ULL << run.w;
+            ++run.w;
+        }
+        // `!rst`, and how it is written as a term of an enable
+        const SExpr running = m_rstNegated ? m_rstRaw : materialize(notBit(m_rst));
+        const std::pair<std::string, bool> runningTerm{m_rstRaw.text, !m_rstNegated};
+        if (runs.size() == 1) {
+            if (!runs[0].held) {
+                emitRegister(key, qRefs, dv, constExpr(1, 1), {}, false, w, runs[0].val, true);
+            } else if (dp && dv.text != key) {
+                emitRegister(key, qRefs, dv, running, {runningTerm}, true, w, 0, false);
+            }
+            return;
+        }
+        SExpr d = dv;
+        SExpr en = constExpr(1, 1);
+        std::vector<std::pair<std::string, bool>> enPath;
+        bool haveEn = false;
+        foldEnable(key, d, en, enPath, haveEn);
+        const SExpr heldEn = haveEn ? materialize(andBits(running, en)) : running;
+        for (const Run& run : runs) {
+            const std::string sub = sliceText(base, lo + run.lo, run.w);
+            if (run.held && !dp) continue;
+            genDff(sub, keyRefs(sub), sliceOf(d, run.lo, run.w), run.held ? heldEn : en, run.w,
+                   run.val, !run.held);
+        }
+    }
+
+    void lowerAsyncReset(AstAlways* ap, const Classification& cls) {
+        VL_RESTORER(m_inReset);
+        VL_RESTORER(m_trackDefs);
+        VL_RESTORER(m_resetGates);
+        m_hasRst = true;
+        m_rstAsync = true;
+        m_rstVarp = cls.rstVarp;
+        m_rstNegated = cls.rstNegated;
+        m_rstRaw = identExpr(varName(cls.rstVarp), 1);
+        m_rst = m_rstNegated ? materialize(notBit(m_rstRaw)) : m_rstRaw;
+        m_resetMemWrites.clear();
+        m_runMemWrites.clear();
+        m_wireDefs.clear();
+        const uint64_t active = cls.rstNegated ? 0 : 1;
+        const int rstWidth = std::max(1, cls.rstVarp->width());
+
+        m_trackDefs = true;
+        Env rstEnv;
+        m_inReset = true;
+        m_bind[cls.rstVarp] = constExpr(active, rstWidth);
+        lowerStmts(ap->stmtsp(), rstEnv);
+        foldPending(rstEnv, nullptr);
+        m_inReset = false;
+
+        Env env;
+        m_bind[cls.rstVarp] = constExpr(active ^ 1, rstWidth);
+        // a memory is not written while the reset is active
+        m_pathCond.emplace_back(m_rstRaw, !m_rstNegated);
+        m_resetGates = m_pathCond.size();
+        lowerStmts(ap->stmtsp(), env);
+        foldPending(env, nullptr);
+        m_pathCond.pop_back();
+        m_bind.erase(cls.rstVarp);
+
+        for (const auto& wr : m_resetMemWrites) {
+            if (!m_runMemWrites.count(wr.first)) {
+                wr.second->v3error("Synthesis: asynchronous reset '" << varName(
+                                       m_rstVarp) << "' writes a memory, which has no such reset");
+                break;
+            }
+        }
+
+        std::vector<std::string> order;
+        std::map<std::string, std::array<PassValue, 2>> vars;  // [reset inactive, active]
+        collectPass(env, 0, order, vars);
+        collectPass(rstEnv, 1, order, vars);
+        for (const std::string& base : order) {
+            const PassValue& run = vars[base][0];
+            const PassValue& rst = vars[base][1];
+            if (base.find('[') != std::string::npos && !m_portElems.count(base)) {
+                ap->v3error("Synthesis: unsupported part-select with a variable offset, '"
+                            << base << "', in a block with an asynchronous reset");
+                continue;
+            }
+            const int width = widthOfKey(base);
+            const auto sameCuts = [&]() {
+                if (run.hasWhole || rst.hasWhole) return false;
+                if (run.slices.empty() || rst.slices.empty()) return true;
+                if (run.slices.size() != rst.slices.size()) return false;
+                for (const auto& sl : run.slices)
+                    if (!rst.slices.count(sl.first)) return false;
+                return true;
+            };
+            if (sameCuts()) {
+                for (const auto& sl : run.any() ? run.slices : rst.slices) {
+                    const auto dit = run.slices.find(sl.first);
+                    const auto rit = rst.slices.find(sl.first);
+                    emitAsyncRegister(base, width, sl.first.first, sl.first.second,
+                                      dit == run.slices.end() ? nullptr : &dit->second,
+                                      rit == rst.slices.end() ? nullptr : &rit->second);
+                }
+                continue;
+            }
+            const SExpr d = passWhole(run, base, width);
+            const SExpr r = passWhole(rst, base, width);
+            // only the bits the block writes: others may have drivers of their own
+            std::vector<std::pair<int, int>> cov;  // (lo, hi)
+            if (run.hasWhole || rst.hasWhole) {
+                cov = writtenIntervals(base, width);
+            } else {
+                for (const PassValue* const pvp : {&run, &rst})
+                    for (const auto& sl : pvp->slices)
+                        cov.emplace_back(sl.first.first, sl.first.first + sl.first.second);
+                std::sort(cov.begin(), cov.end());
+                size_t n = 0;
+                for (const auto& lh : cov) {
+                    if (n && lh.first <= cov[n - 1].second) {
+                        cov[n - 1].second = std::max(cov[n - 1].second, lh.second);
+                    } else {
+                        cov[n++] = lh;
+                    }
+                }
+                cov.resize(n);
+            }
+            for (const auto& lh : cov) {
+                const int w = lh.second - lh.first;
+                const SExpr dPart = sliceOf(d, lh.first, w);
+                const SExpr rPart = sliceOf(r, lh.first, w);
+                emitAsyncRegister(base, width, lh.first, w, run.any() ? &dPart : nullptr,
+                                  rst.any() ? &rPart : nullptr);
+            }
+        }
+        m_wireDefs.clear();
+        m_blockWrites.clear();
     }
 
     // Emit the block's final values as registers / latches / assigns
@@ -2592,134 +3110,7 @@ private:
                         haveEn = true;
                     }
                 }
-                // `if (en) q <= d;` -> dff_en with EN; nested holds
-                // (`if (en) if (we) ... else q <= d;`) fold into one enable
-                for (int level = 0; level < 4; ++level) {
-                    const auto mit = m_muxes.find(d.text);
-                    if (mit == m_muxes.end()) break;
-                    SExpr lvlEn;
-                    if (mit->second.in0.text == key
-                        && (level > 0 || haveEn || mit->second.sel.isIdent)) {
-                        lvlEn = mit->second.sel;
-                        enPath.emplace_back(mit->second.sel.text, false);
-                        d = mit->second.in1;
-                    } else if (mit->second.in1.text == key) {
-                        // hold in the taken branch: enable is the inverted select
-                        lvlEn = materialize(notBit(mit->second.sel));
-                        enPath.emplace_back(mit->second.sel.text, true);
-                        d = mit->second.in0;
-                    } else {
-                        break;
-                    }
-                    en = !haveEn ? lvlEn : materialize(andBits(en, lvlEn));
-                    haveEn = true;
-                }
-                // A synchronous reset the block's classification did not take as
-                // its reset: one written after the assignments (`q <= x; ...
-                // if (rst) q <= 0;`, Vivado's macc example) or on a condition of
-                // its own.  `q <= c ? K : x` goes on the register's reset pin
-                // (FDRE / FDSE have one for free; a mux costs a LUT per bit).
-                // Inside an enable the reset only fires with it: rst = c & en.
-                // Not when the other arm is a block RAM read, which the read
-                // port absorbs below.
-                SExpr ownRst;
-                bool useOwnRst = false;
-                if (!useRst && !m_rstAsync) {
-                    const auto mit = m_muxes.find(d.text);
-                    if (mit != m_muxes.end()) {
-                        const MuxInfo mx = mit->second;
-                        const auto isRead = [&](const SExpr& e) {
-                            if (e.isIdent && m_readPorts.count(e.text)) return true;
-                            const auto it2 = m_muxes.find(e.text);
-                            return it2 != m_muxes.end()
-                                   && ((it2->second.in0.isIdent
-                                        && m_readPorts.count(it2->second.in0.text))
-                                       || (it2->second.in1.isIdent
-                                           && m_readPorts.count(it2->second.in1.text)));
-                        };
-                        if (mx.in1.hasVal && !mx.in0.hasVal && mx.in0.text != key
-                            && !isRead(mx.in0)) {
-                            resetVal = mx.in1.val;
-                            ownRst = mx.sel;
-                            d = mx.in0;
-                            useOwnRst = true;
-                        } else if (mx.in0.hasVal && !mx.in1.hasVal && mx.in1.text != key
-                                   && !isRead(mx.in1)) {
-                            resetVal = mx.in0.val;
-                            ownRst = materialize(notBit(mx.sel));
-                            d = mx.in1;
-                            useOwnRst = true;
-                        }
-                        if (useOwnRst) {
-                            if (!(en.hasVal && en.val)) ownRst = materialize(andBits(ownRst, en));
-                            useRst = true;
-                        }
-                    }
-                }
-                // `if (we) q <= wd; else q <= mem[a];` -- a write-first port (LiteX's
-                // L2 cache, LiteEth's buffers).  Nonblocking, mem[a] is the old word,
-                // so the read is a read-first synchronous port with the same enable,
-                // and the other arm goes back outside it from registered copies of
-                // the select and its value.
-                if (!useRst) {
-                    const auto mit = m_muxes.find(d.text);
-                    const bool isMux = mit != m_muxes.end();
-                    const bool rd0 = isMux && mit->second.in0.isIdent
-                                     && m_readPorts.count(mit->second.in0.text);
-                    const bool rd1 = isMux && mit->second.in1.isIdent
-                                     && m_readPorts.count(mit->second.in1.text);
-                    if (rd0 != rd1) {
-                        const SExpr sel = mit->second.sel;
-                        const SExpr rd = rd0 ? mit->second.in0 : mit->second.in1;
-                        const SExpr other = rd0 ? mit->second.in1 : mit->second.in0;
-                        const auto& port = m_readPorts.at(rd.text);
-                        SMem& m = m_mems.at(port.first);
-                        if (m.sync.size() < m.readIdx.size()) m.sync.resize(m.readIdx.size());
-                        SMem::SyncRead& sr = m.sync[port.second];
-                        if (!sr.used) {
-                            const std::string raw = sanitizeName(key) + "__rd";
-                            declWire(raw, width);
-                            sr.used = true;
-                            sr.en = en;
-                            sr.path = enPath;
-                            sr.q = raw;
-                            sr.qRefs = {raw};
-                            sr.clk = m_clk;
-                            m.clk = m_clk;
-                            m_deferred.push_back({raw, {raw}, rd, en, m_clk, width, m_negedge});
-                            const SExpr selQ = newWire(1);
-                            genDff(selQ.text, {selQ.text}, sel, en, 1, 0, false);
-                            const SExpr otherQ = newWire(width);
-                            genDff(otherQ.text, {otherQ.text}, other, en, width, 0, false);
-                            SExpr rawE = identExpr(raw, width);
-                            rawE.refs = {raw};
-                            addAssign(
-                                key, genMux(selQ, rd0 ? rawE : otherQ, rd0 ? otherQ : rawE, width),
-                                qRefs);
-                            continue;
-                        }
-                    }
-                }
-                // `if (re) q <= {m1[a], m0[a]};`: a register per part, so that each
-                // memory read in it can be its memory's synchronous read port
-                const auto cit = d.isIdent ? m_concats.find(d.text) : m_concats.end();
-                if (!useRst && cit != m_concats.end() && key.find('[') == std::string::npos
-                    && std::any_of(cit->second.begin(), cit->second.end(),
-                                   [&](const SExpr& p) { return m_readPorts.count(p.text); })) {
-                    int lo = width;
-                    for (const SExpr& part : cit->second) {
-                        lo -= part.width;
-                        const std::string sub = key + "[" + std::to_string(lo)
-                                                + "+:" + std::to_string(part.width) + "]";
-                        if (!absorbSyncRead(sub, keyRefs(sub), part, en, enPath, part.width))
-                            genDff(sub, keyRefs(sub), part, en, part.width, 0, false);
-                    }
-                    continue;
-                }
-                // `if (re) q <= mem[a];` with no reset -> a synchronous read
-                // port whose output register is the BRAM's own
-                if (!useRst && absorbSyncRead(key, qRefs, d, en, enPath, width)) continue;
-                genDff(key, qRefs, d, en, width, resetVal, useRst, useOwnRst ? &ownRst : nullptr);
+                emitRegister(key, qRefs, d, en, enPath, haveEn, width, resetVal, useRst);
             } else if (m_latch || m_comb) {
                 std::map<std::string, HoldSplit> memo;
                 const HoldSplit hs = splitHold(val, key, memo);
@@ -3521,6 +3912,17 @@ private:
             // Big memory element write: becomes a write port
             SMem& m = m_mems[lv.memVarp];
             if (!m_seq) errMsg("memory " + m.name + " written outside a clocked block");
+            if (m_inReset || m_resetGates) {
+                std::string sig = m.name + "|" + lv.idx.text + "|" + std::to_string(lv.memLo) + "|"
+                                  + std::to_string(lv.memW) + "|" + rhs.text;
+                for (size_t i = m_resetGates; i < m_pathCond.size(); ++i)
+                    sig += (m_pathCond[i].second ? "|!" : "|") + m_pathCond[i].first.text;
+                if (m_inReset) {
+                    m_resetMemWrites.emplace_back(sig, m_alwaysp);
+                    return;
+                }
+                m_runMemWrites.insert(sig);
+            }
             SMem::Write w;
             w.idx = materialize(lv.idx);
             w.data = rhs;
