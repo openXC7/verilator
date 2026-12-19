@@ -106,6 +106,11 @@ class UdpVisitor final : public VNVisitor {
 
         m_alwaysBlockp = new AstAlways{fl, VAlwaysKwd::ALWAYS_STAR, nullptr, nullptr};
         fl->warnOff(V3ErrorCode::LATCH, true);
+        // Inputs no line matches give x (IEEE 1800-2023 29.3.4); a netlist would need a latch
+        // for them if the output was not assigned
+        if (v3Global.opt.synthOnly() && nodep->linesp() && nodep->linesp()->udpIsCombo()) {
+            m_alwaysBlockp->addStmtsp(newOutputAssign(fl, getOutputNum(nodep, "x"), false));
+        }
         iterateChildren(nodep);
 
         nodep->replaceWith(m_alwaysBlockp);

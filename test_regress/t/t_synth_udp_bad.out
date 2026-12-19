@@ -1,0 +1,6 @@
+%Error: t/t_synth_udp_bad.v:7:11: Synthesis: sequential user-defined primitive 'dff_udp' is not supported; write it as an always_ff or always_latch
+                                : ... note: In instance 't'
+    7 | primitive dff_udp(output reg q, input c, input d);
+      |           ^~~~~~~
+        ... See the manual at https://verilator.org/verilator_doc.html?v=latest for more assistance.
+%Error: Exiting due to

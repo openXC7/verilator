@@ -89,6 +89,7 @@ module tb;
     logic [3:0] q_delay;
     logic [7:0] w_elem;
     logic [47:0] q_slots;
+    logic w_udp;
   } outs_t;
   outs_t got, expected;
 `define PORTS(v) \
@@ -96,7 +97,8 @@ module tb;
     .nested(v.nested), .part(v.part), .oor(v.oor), .wild(v.wild), .dec(v.dec), .tab(v.tab), \
     .if_cnt(v.if_cnt), .if_twice(v.if_twice), .if_plus(v.if_plus), .farr(v.farr), \
     .xmr(v.xmr), .aeq(v.aeq), .shifted(v.shifted), .q_init(v.q_init), .w_or(v.w_or), .w_and(v.w_and), \
-    .w_inst(v.w_inst), .q_delay(v.q_delay), .w_elem(v.w_elem), .q_slots(v.q_slots)
+    .w_inst(v.w_inst), .q_delay(v.q_delay), .w_elem(v.w_elem), .q_slots(v.q_slots), \
+    .w_udp(v.w_udp)
   t dut(`PORTS(got));
   t_ref model(`PORTS(expected));
 
@@ -130,6 +132,7 @@ module tb;
     `CHECK(q_delay)
     `CHECK(w_elem)
     `CHECK(q_slots)
+    `CHECK(w_udp)
   endtask
 
   initial begin

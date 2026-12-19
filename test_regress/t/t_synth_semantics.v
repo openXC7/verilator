@@ -17,6 +17,16 @@
  `define NAME(n) n
 `endif
 
+primitive `NAME(udp)(output y, input a, input b, input c);
+  table
+    0 0 ? : 1;
+    1 ? 0 : 1;
+    1 1 1 : 0;
+    0 1 ? : 0;
+    1 0 1 : 0;
+  endtable
+endprimitive
+
 package `NAME(pkg);
   parameter int TABLE[4] = '{3, 14, 15, 92};
 endpackage
@@ -61,7 +71,8 @@ module `NAME(t)(
     output logic [3:0] w_or, output logic [3:0] w_and, output logic [3:0] w_inst,
     output logic [3:0] q_delay,
     output logic [7:0] w_elem,
-    output logic [47:0] q_slots
+    output logic [47:0] q_slots,
+    output logic w_udp
 );
   // Two asynchronous resets to the same value, of a one-bit register
   always_ff @(posedge clk or negedge ra or negedge rb)
@@ -226,4 +237,7 @@ module `NAME(t)(
 `endif
     end
   assign q_slots = slots;
+
+  // a user-defined primitive
+  `NAME(udp) u_udp (w_udp, d[0], d[1], d[2]);
 endmodule

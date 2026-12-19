@@ -9754,7 +9754,7 @@ public:
         adoptPackageVars(rootp);
         for (AstNodeModule* modp = rootp->modulesp(); modp;
              modp = VN_AS(modp->nextp(), NodeModule)) {
-            if (VN_IS(modp, Module) && !modp->dead()) process(modp);
+            if ((VN_IS(modp, Module) || VN_IS(modp, Primitive)) && !modp->dead()) process(modp);
         }
         for (AstNodeModule* modp = rootp->modulesp(); modp;
              modp = VN_AS(modp->nextp(), NodeModule)) {
@@ -9787,8 +9787,20 @@ static void emitStructTo(std::ostream& os) {
     std::set<std::string> bbDeclared;
     for (AstNodeModule* modp = v3Global.rootp()->modulesp(); modp;
          modp = VN_AS(modp->nextp(), NodeModule)) {
-        if (!VN_IS(modp, Module)) continue;  // packages, interfaces, classes, $unit
+        // packages, interfaces, classes and $unit have no netlist of their own
+        if (!VN_IS(modp, Module) && !VN_IS(modp, Primitive)) continue;
         if (modp->dead()) continue;
+        if (VN_IS(modp, Primitive)) {
+            // V3Udp made its table one combinational block, or else a block per line
+            int blocks = 0;
+            modp->foreach([&](const AstAlways*) { ++blocks; });
+            if (blocks != 1) {
+                modp->v3error("Synthesis: sequential user-defined primitive "
+                              << modp->prettyNameQ()
+                              << " is not supported; write it as an always_ff or always_latch");
+                continue;
+            }
+        }
         if (V3EmitStruct::isBlackbox(modp)) {
             // kept as instances only, but declared (ports and directions) so
             // the netlist tools know which pins are outputs -- except a library
@@ -9817,5 +9829,15 @@ static void emitStructTo(std::ostream& os) {
                         v3Global.opt.structOnlyReport()};
         sm.run(os);
         os.flush();
+        // An instance of something this loop passes over would be in the netlist without a
+        // definition, so without what it does
+        modp->foreach([](const AstCell* cellp) {
+            const AstNodeModule* const subp = cellp->modp();
+            if (!subp || VN_IS(subp, Module) || VN_IS(subp, Primitive) || VN_IS(subp, Iface))
+                return;
+            cellp->v3error("Synthesis: instance " << cellp->prettyNameQ() << " of "
+                                                  << subp->prettyNameQ()
+                                                  << " has no definition in the netlist");
+        });
     }
 }
