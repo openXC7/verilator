@@ -356,7 +356,8 @@ private:
             && nodep->sentreep()->sensesp()->isComboStar()) {
             const bool noReads = nodep->forall(
                 [&](const AstNodeVarRef* refp) { return !refp->access().isReadOrRW(); });
-            if (noReads) {
+            // (Synthesis builds it as always_comb, as the block would otherwise be lost)
+            if (noReads && !v3Global.opt.synthOnly()) {
                 nodep->v3warn(ALWNEVER, "'always @*' will never execute as expression list is "
                                         "empty (no variables read)\n"
                                             << nodep->warnMore()

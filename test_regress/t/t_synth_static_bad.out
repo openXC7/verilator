@@ -1,0 +1,11 @@
+%Error: t/t_synth_static_bad.v:10:28: Synthesis: static variable 'n' of a function keeps its value from one call to the next
+                                    : ... note: In instance 't'
+   10 |     static logic [3:0] n = 4'd3;
+      |                            ^~~~
+        ... See the manual at https://verilator.org/verilator_doc.html?v=latest for more assistance.
+%Error: t/t_synth_static_bad.v:10:24: 'n' of a static function or task is read where it is not assigned, so it would need a latch to hold its value from an earlier call
+                                    : ... note: In instance 't'
+                                    : ... Suggest assigning it on every path, or making the function automatic
+   10 |     static logic [3:0] n = 4'd3;
+      |                        ^
+%Error: Exiting due to

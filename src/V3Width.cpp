@@ -1440,6 +1440,12 @@ class WidthVisitor final : public VNVisitor {
         }
     }
 
+    // Synthesis: an index wider than the vector or array needs must not lose its upper bits when
+    // it selects what is written, as a write out of range has to change nothing (IEEE 1800-2023
+    // 7.4.5).  (A read out of range is X, which the truncated index's value stands in for.)
+    static bool keepsFullIndex(const AstNodeExpr* fromp, const AstNodeExpr* indexp, int selwidth) {
+        return v3Global.opt.synthOnly() && fromp->isLValue() && indexp->width() > selwidth;
+    }
     void visit(AstSel* nodep) override {
         // Signed: always unsigned; Real: Not allowed
         // LSB is self-determined (IEEE 2012 11.5.1)
@@ -1583,8 +1589,9 @@ class WidthVisitor final : public VNVisitor {
                 // we want the select to be truncated to fit within the
                 // maximum select range, e.g. turn Xs outside of the select
                 // into something fast which pulls from within the array.
-                widthCheckSized(nodep, "Extract Range", nodep->lsbp(), selwidthDTypep, EXTEND_EXP,
-                                false /*NOWARN*/);
+                if (!keepsFullIndex(nodep->fromp(), nodep->lsbp(), selwidth))
+                    widthCheckSized(nodep, "Extract Range", nodep->lsbp(), selwidthDTypep,
+                                    EXTEND_EXP, false /*NOWARN*/);
             }
             // UINFOTREE(9, nodep, "", "seldone");
         }
@@ -1665,8 +1672,9 @@ class WidthVisitor final : public VNVisitor {
                         }
                     }
                 }
-                widthCheckSized(nodep, "Extract Range", nodep->bitp(), selwidthDTypep, EXTEND_EXP,
-                                false /*NOWARN*/);
+                if (!keepsFullIndex(nodep->fromp(), nodep->bitp(), selwidth))
+                    widthCheckSized(nodep, "Extract Range", nodep->bitp(), selwidthDTypep,
+                                    EXTEND_EXP, false /*NOWARN*/);
             }
         }
     }
