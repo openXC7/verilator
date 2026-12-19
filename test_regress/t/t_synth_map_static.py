@@ -17,8 +17,9 @@ test.compile(verilator_flags2=[
              make_top_shell=False,
              make_main=False)
 
-test.compile(top_filename='t/t_synth_map_static_tb.v',
-             verilator_flags2=['--binary', '--top-module', 'tb', '-Wno-MULTIDRIVEN', '-Wno-LATCH', mapped])
+test.compile(
+    top_filename='t/t_synth_map_static_tb.v',
+    verilator_flags2=['--binary', '--top-module', 'tb', '-Wno-MULTIDRIVEN', '-Wno-LATCH', mapped])
 
 test.execute()
 

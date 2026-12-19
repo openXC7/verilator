@@ -19,7 +19,10 @@ test.compile(verilator_flags2=[
              make_main=False)
 
 test.compile(top_filename='t/t_synth_map_assert_tb.v',
-             verilator_flags2=['--binary', '--top-module', 'tb', '-Wno-MULTIDRIVEN', '-Wno-CASEINCOMPLETE', '--no-assert', mapped])
+             verilator_flags2=[
+                 '--binary', '--top-module', 'tb', '-Wno-MULTIDRIVEN', '-Wno-CASEINCOMPLETE',
+                 '--no-assert', mapped
+             ])
 
 test.execute()
 
