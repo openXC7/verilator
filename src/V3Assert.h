@@ -48,6 +48,8 @@ public:
 class V3Assert final {
 public:
     static void assertAll(AstNetlist* nodep) VL_MT_DISABLED;
+    // For synthesis: drop assertions and the checks of 'unique if', which are not hardware
+    static void dropAll(AstNetlist* nodep) VL_MT_DISABLED;
 };
 
 #endif  // Guard

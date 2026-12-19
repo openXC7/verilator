@@ -295,6 +295,7 @@ static void process() {
 
         // Assertion insertion
         //    After we've added block coverage, but before other nasty transforms
+        if (v3Global.opt.synthOnly()) V3Assert::dropAll(v3Global.rootp());
         V3AssertCommon::collectDefaultDisable(v3Global.rootp());
         V3AssertNfa::assertNfaAll(v3Global.rootp());
         // V3AssertProp removed: NFA subsumes multi-cycle property lowering.

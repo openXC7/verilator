@@ -21,5 +21,7 @@ test.compile(verilator_flags2=[
 test.file_grep(netlist, r'RTL_')
 test.file_grep(netlist, r'module leaf')
 test.file_grep_not(netlist, r'RTL_ADD')
+# --struct-only-full-case: no latch for the selector value that no item matches
+test.file_grep_not(netlist, r'(?i)latch')
 
 test.passes()

@@ -1983,6 +1983,26 @@ public:
 //######################################################################
 // Top Assert class
 
+void V3Assert::dropAll(AstNetlist* nodep) {
+    UINFO(2, __FUNCTION__ << ":");
+    std::vector<AstNodeCoverOrAssert*> dropps;
+    nodep->foreach([&](AstNodeCoverOrAssert* ap) {
+        // $cast() assigns in its condition, so is not only a check
+        if (!VN_IS(ap, AssertIntrinsic)) dropps.push_back(ap);
+    });
+    // An assertion's pass and fail statements may hold others: innermost first
+    for (auto it = dropps.rbegin(); it != dropps.rend(); ++it) {
+        VL_DO_DANGLING((*it)->unlinkFrBack()->deleteTree(), *it);
+    }
+    // The branches of an if are tried in order whatever its keyword claims
+    nodep->foreach([](AstIf* ifp) {
+        ifp->uniquePragma(false);
+        ifp->unique0Pragma(false);
+        ifp->priorityPragma(false);
+    });
+    V3Global::dumpCheckGlobalTree("assertdrop", 0, dumpTreeEitherLevel() >= 3);
+}
+
 void V3Assert::assertAll(AstNetlist* nodep) {
     UINFO(2, __FUNCTION__ << ":");
     { AssertVisitor{nodep}; }  // Destruct before checking

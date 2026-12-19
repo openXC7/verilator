@@ -133,6 +133,8 @@ struct SItem final {
     std::vector<std::string> reads;  // identifiers consumed
     std::vector<std::string> writes;  // identifiers driven (root names)
     bool keep = false;  // never removed by DCE (memories, user cells)
+    const AstAlways* heldIn = nullptr;  // drives a block's static local that this block does
+                                        // not assign on every path
     std::string text;  // COMMENT
 };
 
@@ -348,6 +350,7 @@ class StructModule final {
     std::unordered_set<std::string> m_loopIdxKeys;  // keys of this block's for loop indices
     std::unordered_set<std::string>
         m_procLocalNames;  // variables declared inside procedural blocks
+    std::unordered_set<std::string> m_procStaticNames;  // ... those that keep their value
     std::unordered_set<std::string> m_portElems;  // names of the elements of port arrays (arr[3])
     SExpr m_clk;
     bool m_negedge = false;
@@ -360,6 +363,7 @@ class StructModule final {
     AstNodeExpr* m_rstCondp = nullptr;
     // An asynchronously reset block is lowered twice (lowerAsyncReset)
     bool m_inReset = false;  // the pass with the reset active
+    std::unordered_map<std::string, std::string> m_netText;  // what materialize put on a net
     bool m_trackDefs = false;  // record what addAssign puts on each net in m_wireDefs
     std::unordered_map<std::string, std::string> m_wireDefs;
     size_t m_resetGates = 0;  // leading m_pathCond entries that are the reset's own
@@ -367,6 +371,7 @@ class StructModule final {
         m_resetMemWrites;  // made in the reset pass
     std::set<std::string> m_runMemWrites;  // and in the other one
     std::vector<std::pair<SExpr, bool>> m_pathCond;  // (cond, negated)
+    std::vector<std::pair<SExpr, bool>> m_armCond;  // same, of the ?: arms being lowered
     std::vector<const AstJumpBlock*> m_jumpStack;
     std::vector<std::pair<std::string, int>> m_regsInBlock;
     // bits each variable is assigned in the current block, as (lo, width)
@@ -651,6 +656,7 @@ public:
         lowerPass(m_modp->stmtsp());
         emitMemories();
         fillStaticInits();
+        checkHeldLocals();
         shareOperators();
         dce();
         if (m_xilinx) xilinxRelabel();
@@ -798,7 +804,15 @@ private:
         if (e.isIdent || e.isConst) return e;
         const SExpr w = newWire(e.width);
         addAssign(w.text, e);
+        m_netText[w.text] = e.text;
         return w;
+    }
+    // Are two nets the same, or made from the same expression?
+    bool sameNet(const std::string& a, const std::string& b) const {
+        if (a == b) return true;
+        const auto ait = m_netText.find(a);
+        const auto bit = m_netText.find(b);
+        return ait != m_netText.end() && bit != m_netText.end() && ait->second == bit->second;
     }
 
     // ---- primitives (sv_tran_struct gen_binary_op / gen_unary_op / gen_mux / gen_dff_en) ----
@@ -996,7 +1010,10 @@ private:
         }
         m_declNames.insert(name);
         m_varName[varp] = name;
-        if (procedural && !varp->isParam()) m_procLocalNames.insert(name);
+        if (procedural && !varp->isParam()) {
+            m_procLocalNames.insert(name);
+            if (!varp->lifetime().isAutomatic()) m_procStaticNames.insert(name);
+        }
         SDecl d;
         d.name = name;
         d.dir = procedural ? VDirection{VDirection::NONE} : varp->direction();
@@ -1912,7 +1929,8 @@ private:
         const auto powerUp = [&](const std::string& name, const uint64_t v) {
             bool placed = false;
             for (SItem& it : m_items) {
-                if (it.kind != SItem::CELL || (it.prim != "dff_en" && it.prim != "dffn_en"))
+                if (it.kind != SItem::CELL
+                    || (it.prim != "dff_en" && it.prim != "dffn_en" && it.prim != "latch_en"))
                     continue;
                 for (const SPin& pin : it.pins) {
                     if (pin.name != "q") continue;
@@ -1991,6 +2009,36 @@ private:
                  + kv.second->num().ascii(true, true));
             addAssign(kv.first, lowerExpr(kv.second, env));
             written.insert(kv.first);
+        }
+    }
+
+    // The initialiser of a static variable declared in a block.  It runs once, before time
+    // starts, so is the variable's power-up value, not an assignment each time the block runs:
+    // that would make a register a constant, and hide that a combinational block needs a latch.
+    std::unordered_set<const AstVar*> m_blockStatics;  // seen: a block may be lowered twice
+    void blockStaticInit(AstInitialStaticStmt* isp, Env& env) {
+        for (AstNode* sp = isp->stmtsp(); sp; sp = sp->nextp()) {
+            AstAssign* const asp = VN_CAST(sp, Assign);
+            const AstVarRef* const refp = asp ? VN_CAST(asp->lhsp(), VarRef) : nullptr;
+            if (!refp) {
+                if (!VN_IS(sp, Var) && !VN_IS(sp, Comment))
+                    errNode(sp, "initial value of a static variable not supported");
+                continue;
+            }
+            AstVar* const varp = refp->varp();
+            if (m_localKey.count(varp)) {  // of an inlined function, whose locals are temporaries
+                lowerStmt(asp, env);
+                continue;
+            }
+            if (VN_IS(asp->rhsp(), CReset)) continue;  // no value given
+            AstConst* const cp = VN_CAST(asp->rhsp(), Const);
+            if (!cp || !VN_IS(varp->dtypep()->skipRefp(), BasicDType)) {
+                errNode(asp, "initial value of static variable " + varp->prettyNameQ()
+                                 + " is not a constant; it is set once, not each time the block"
+                                   " runs (automatic would be)");
+            } else if (m_blockStatics.insert(varp).second) {
+                m_staticInits.emplace_back(varName(varp), cp);
+            }
         }
     }
 
@@ -3209,12 +3257,13 @@ private:
                     // A loop index only assigned on some paths (a loop under an if, or
                     // inside another loop) holds nothing: its uses are already unrolled
                     addAssign(key, hs.d, qRefs);
-                } else if (hs.holds && m_alwaysComb && m_procLocalNames.count(rootIdent(key))) {
-                    // A variable declared in a begin block inside the always_comb and
-                    // assigned only where that block runs is a temporary of that block:
-                    // nothing outside can read it, so the paths that skip the block hold
-                    // nothing that matters
+                } else if (hs.holds && !m_latch && m_procLocalNames.count(rootIdent(key))) {
+                    // A variable declared in a begin block inside the block and assigned only
+                    // where that block runs is usually a temporary: the reads are of the
+                    // values assigned, not of this net.  If something does read it, it is read
+                    // where it holds an earlier value: see checkHeldLocals
                     addAssign(key, hs.d, qRefs);
+                    if (m_procStaticNames.count(rootIdent(key))) m_items.back().heldIn = m_alwaysp;
                 } else if (!hs.holds) {
                     if (m_latch) {
                         warnNode(m_alwaysp, "always_latch assigns " + key
@@ -3222,20 +3271,11 @@ private:
                                                   " as combinational logic");
                     }
                     addAssign(key, val, qRefs);
-                } else if (m_alwaysComb) {
-                    m_alwaysp->v3error("always_comb does not assign '"
-                                       << key << "' on every path, so it would need a latch"
-                                       << " (IEEE 1800-2023 9.2.2.2)\n"
-                                       << m_alwaysp->warnMore()
-                                       << "... Suggest assigning it on every path, or using"
-                                          " always_latch");
+                } else if (!m_latch) {
+                    // A latch is only ever meant in an always_latch
+                    errLatch(m_alwaysp, key);
                     addAssign(key, hs.d, qRefs);  // keep the netlist well formed
                 } else {
-                    if (m_comb) {
-                        warnNode(m_alwaysp, "latch inferred for " + key
-                                                + ": not assigned on every path of a"
-                                                  " combinational always block");
-                    }
                     genLatch(key, qRefs, materialize(hs.en), hs.d, width);
                 }
             } else {
@@ -3243,6 +3283,28 @@ private:
             }
         }
         m_blockWrites.clear();
+    }
+
+    static void errLatch(const AstAlways* alwaysp, const std::string& key) {
+        const bool isComb = alwaysp->keyword() == VAlwaysKwd::ALWAYS_COMB;
+        alwaysp->v3error((isComb ? "always_comb" : "combinational always")
+                         << " does not assign '" << key
+                         << "' on every path, so it would need a latch"
+                         << (isComb ? " (IEEE 1800-2023 9.2.2.2)\n" : "\n") << alwaysp->warnMore()
+                         << "... Suggest assigning it on every path, or using always_latch");
+    }
+    // Static locals of combinational blocks that something reads on a path that has not
+    // assigned them: they hold a value from an earlier run of the block, which is a latch
+    void checkHeldLocals() {
+        std::vector<bool> alive;
+        std::set<std::pair<const AstAlways*, std::string>> told;
+        for (size_t i = 0; i < m_items.size(); ++i) {
+            const SItem& it = m_items[i];
+            if (!it.heldIn) continue;
+            if (alive.empty()) alive = markLive({});
+            const std::string name = rootIdent(it.lhs);
+            if (alive[i] && told.emplace(it.heldIn, name).second) errLatch(it.heldIn, name);
+        }
     }
 
     // A combinational or latch block's final value for `key` split into where
@@ -3857,17 +3919,7 @@ private:
         } else if (AstInitialAutomaticStmt* const iap = VN_CAST(nodep, InitialAutomaticStmt)) {
             lowerStmts(iap->stmtsp(), env);
         } else if (AstInitialStaticStmt* const isp = VN_CAST(nodep, InitialStaticStmt)) {
-            // The initialiser of a static variable declared in the block runs once, before
-            // time starts.  In a clocked block that variable is a register (reg old; old <= x;
-            // if (old & ~x) ...): its default reset is the power-up value, not an assignment
-            // of every clock, which would make every read of it a constant and drop the
-            // register.
-            bool onlyResets = m_seq;
-            for (AstNode* sp = isp->stmtsp(); sp && onlyResets; sp = sp->nextp()) {
-                const AstAssign* const ap = VN_CAST(sp, Assign);
-                onlyResets = ap && VN_IS(ap->rhsp(), CReset);
-            }
-            if (!onlyResets) lowerStmts(isp->stmtsp(), env);
+            blockStaticInit(isp, env);
         } else if (isNoHardwareStmt(nodep)) {
             warnNode(nodep, "non-synthesisable statement dropped");
         } else if (VN_IS(nodep, NodeReadWriteMem)) {
@@ -5573,7 +5625,11 @@ private:
         checkCaseKeyword(cp, analyzeCase(cp), ca.defaultp != nullptr, full, ca.parallel);
         if (full) ca.defaultp = nullptr;  // unreachable
         // Constant labels testing few selector bits: steer by those bits
-        const CaseTable table = caseTable(cp);
+        CaseTable table = caseTable(cp);
+        if (full) {  // a value no item matches never occurs, or takes the last (full_case)
+            std::replace(table.arm.begin(), table.arm.end(), -1,
+                         static_cast<int>(ca.arms.size()) - 1);
+        }
         if (!table.tested.empty()
             && caseTreeLeaves(table, 0, table.arm.size()) <= 2 * ca.arms.size() + 2) {
             lowerCaseBits(ca, table, sel, 0, table.arm.size(), env);
@@ -5982,8 +6038,11 @@ private:
         if (AstCond* const cp = VN_CAST(nodep, Cond)) {
             const SExpr sel = materialize(toBool(lowerExpr(cp->condp(), env)));
             if (sel.hasVal) return lowerExpr(sel.val ? cp->thenp() : cp->elsep(), env);
+            m_armCond.emplace_back(sel, false);
             const SExpr in1 = materialize(lowerExpr(cp->thenp(), env));
+            m_armCond.back().second = true;
             const SExpr in0 = materialize(lowerExpr(cp->elsep(), env));
+            m_armCond.pop_back();
             return genMux(sel, in0, in1, width);
         }
         if (AstSel* const sp = VN_CAST(nodep, Sel)) return lowerSel(sp, env);
@@ -6206,6 +6265,23 @@ private:
         return e;
     }
 
+    // The arm of a value's muxes that the if-conditions here select: a temporary assigned
+    // under a condition and read under it again is not read where it holds
+    SExpr onPath(SExpr v) const {
+        while (true) {
+            const auto it = m_muxes.find(v.text);
+            if (it == m_muxes.end()) return v;
+            const MuxInfo& mux = it->second;
+            const SExpr* armp = nullptr;
+            for (const auto* const condsp : {&m_pathCond, &m_armCond}) {
+                for (const auto& c : *condsp) {
+                    if (sameNet(c.first.text, mux.sel.text)) armp = c.second ? &mux.in0 : &mux.in1;
+                }
+            }
+            if (!armp) return v;
+            v = SExpr{*armp};
+        }
+    }
     SExpr lowerVarRef(AstVarRef* vp, Env& env) {
         const AstVar* const varp = vp->varp();
         const auto bit = m_bind.find(varp);
@@ -6219,6 +6295,9 @@ private:
         }
         const std::string name = varName(varp);
         const auto cit = env.cur.find(name);
+        if (cit != env.cur.end() && !m_seq && m_procStaticNames.count(name)) {
+            return assembleFromMap(name, onPath(cit->second), env.cur);
+        }
         // a whole value with slice writes after it (word = x; word[8*k +: 8] = b;):
         // the slices go on top -- setKey erases older slices on a whole write
         if (cit != env.cur.end()) return assembleFromMap(name, cit->second, env.cur);

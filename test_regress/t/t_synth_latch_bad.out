@@ -1,0 +1,32 @@
+%Error: t/t_synth_latch_bad.v:13:3: combinational always does not assign 'q_star' on every path, so it would need a latch
+                                  : ... note: In instance 't'
+                                  : ... Suggest assigning it on every path, or using always_latch
+   13 |   always @* if (a) q_star = b;
+      |   ^~~~~~
+        ... See the manual at https://verilator.org/verilator_doc.html?v=latest for more assistance.
+%Error: t/t_synth_latch_bad.v:14:3: combinational always does not assign 'q_list' on every path, so it would need a latch
+                                  : ... note: In instance 't'
+                                  : ... Suggest assigning it on every path, or using always_latch
+   14 |   always @(a or b) if (a) q_list = b;
+      |   ^~~~~~
+%Error: t/t_synth_latch_bad.v:15:3: combinational always does not assign 'q_case' on every path, so it would need a latch
+                                  : ... note: In instance 't'
+                                  : ... Suggest assigning it on every path, or using always_latch
+   15 |   always @* case (s)
+      |   ^~~~~~
+%Error: t/t_synth_latch_bad.v:19:3: always_comb does not assign 'q_comb' on every path, so it would need a latch (IEEE 1800-2023 9.2.2.2)
+                                  : ... note: In instance 't'
+                                  : ... Suggest assigning it on every path, or using always_latch
+   19 |   always_comb if (a) q_comb = b;
+      |   ^~~~~~~~~~~
+%Error: t/t_synth_latch_bad.v:21:3: combinational always does not assign 'tmp' on every path, so it would need a latch
+                                  : ... note: In instance 't'
+                                  : ... Suggest assigning it on every path, or using always_latch
+   21 |   always @* begin : blk_local
+      |   ^~~~~~
+%Error: t/t_synth_latch_bad.v:26:3: always_comb does not assign 'held' on every path, so it would need a latch (IEEE 1800-2023 9.2.2.2)
+                                  : ... note: In instance 't'
+                                  : ... Suggest assigning it on every path, or using always_latch
+   26 |   always_comb begin
+      |   ^~~~~~~~~~~
+%Error: Exiting due to
