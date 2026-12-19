@@ -8,7 +8,7 @@ import vltest_bootstrap
 
 test.scenarios('vlt')
 
-# Logic inside an interface is not supported by the structural flow
+# An instance inside an interface is not supported by the structural flow
 test.compile(verilator_flags2=['--struct-only-output', test.obj_dir + '/netlist.v'],
              verilator_make_gmake=False,
              make_top_shell=False,

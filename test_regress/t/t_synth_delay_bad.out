@@ -1,0 +1,7 @@
+%Error: t/t_synth_delay_bad.v:12:8: Synthesis: assignment after a delay in an initial block: hardware only has the value before it
+                                  : ... note: In instance 't'
+   12 |     #5 en = 0;
+      |        ^~
+        ... See the manual at https://verilator.org/verilator_doc.html?v=latest for more assistance.
+%Warning-STRUCT: variable en is only assigned by an initial block; treated as the constant 1
+%Error: Exiting due to

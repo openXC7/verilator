@@ -3251,6 +3251,41 @@ class ConstVisitor final : public VNVisitor {
         VL_DO_DANGLING(pushDeletep(nodep), nodep);
     }
 
+    // The most the value of an index can be, as far as its form tells
+    static int64_t maxIndex(const AstNodeExpr* nodep) {
+        constexpr int64_t LIMIT = int64_t{1} << 31;
+        const int64_t byWidth = nodep->width() > 30 ? LIMIT : (int64_t{1} << nodep->width()) - 1;
+        int64_t max = byWidth;
+        if (const AstConst* const cp = VN_CAST(nodep, Const)) {
+            return cp->num().isFourState() || cp->width() > 32
+                       ? LIMIT
+                       : static_cast<int64_t>(cp->toUQuad());
+        } else if (const AstExtend* const ep = VN_CAST(nodep, Extend)) {
+            max = maxIndex(ep->lhsp());
+        } else if (const AstMul* const mp = VN_CAST(nodep, Mul)) {
+            max = maxIndex(mp->lhsp()) * maxIndex(mp->rhsp());
+        } else if (const AstAdd* const ap = VN_CAST(nodep, Add)) {
+            max = maxIndex(ap->lhsp()) + maxIndex(ap->rhsp());
+        } else if (const AstShiftL* const sp = VN_CAST(nodep, ShiftL)) {
+            const AstConst* const cp = VN_CAST(sp->rhsp(), Const);
+            if (cp && cp->toUInt() < 31) max = maxIndex(sp->lhsp()) << cp->toUInt();
+        } else if (const AstConcat* const cp = VN_CAST(nodep, Concat)) {
+            if (cp->rhsp()->width() < 31)
+                max = (maxIndex(cp->lhsp()) << cp->rhsp()->width()) + maxIndex(cp->rhsp());
+        }
+        return max < 0 ? LIMIT : std::min({max, byWidth, LIMIT});
+    }
+    // Whether a select of a select is a select of the whole.  When it is written and may reach
+    // past the end of the inner one, only the inner one says which bits are not to be written; a
+    // netlist has nothing else that would stop the write
+    static bool matchSelSel(const AstSel* nodep) {
+        if (!VN_IS(nodep->fromp(), Sel)) return false;
+        if (!v3Global.opt.synthOnly() || !nodep->isLValue()) return true;
+        const int belowWidth = VN_AS(nodep->fromp(), Sel)->widthConst();
+        const AstConst* const lsbp = VN_CAST(nodep->lsbp(), Const);
+        if (lsbp && lsbp->num().isNegative() && lsbp->num().isSigned()) return false;
+        return maxIndex(nodep->lsbp()) + nodep->widthConst() <= belowWidth;
+    }
     void replaceSelSel(AstSel* nodep) {
         // SEL(SEL({x},a,b),c,d) => SEL({x},a+c,d)
         // cppcheck-suppress constVariablePointer // children unlinked below
@@ -4741,7 +4776,7 @@ class ConstVisitor final : public VNVisitor {
     TREEOPV("AstSel{matchSelRand(nodep)}",      "DONE");
     TREEOPV("AstSel{operandSelExtend(nodep)}",  "DONE");
     TREEOPV("AstSel{operandSelFull(nodep)}",    "replaceWChild(nodep, nodep->fromp())");
-    TREEOPV("AstSel{$fromp.castSel}",           "replaceSelSel(nodep)");
+    TREEOPV("AstSel{matchSelSel(nodep)}",       "replaceSelSel(nodep)");
     TREEOPV("AstSel{$fromp.castAdd, operandSelBiLower(nodep)}", "DONE");
     TREEOPV("AstSel{$fromp.castAnd, operandSelBiLower(nodep)}", "DONE");
     TREEOPV("AstSel{$fromp.castOr,  operandSelBiLower(nodep)}", "DONE");
