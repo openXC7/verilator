@@ -1812,8 +1812,7 @@ private:
                         uint64_t value = 0;
                         bool never = false;
                         for (int b = 0; b < num.width(); ++b) {
-                            const bool wild
-                                = cp->casex() ? num.bitIsXZ(b) : num.bitIsZ(b);
+                            const bool wild = cp->casex() ? num.bitIsXZ(b) : num.bitIsZ(b);
                             if (wild) continue;
                             if (num.bitIsXZ(b)) never = true;  // casez: an x bit never matches
                             care |= 1ULL << b;
@@ -3160,8 +3159,7 @@ private:
         m_runMemWrites.clear();
         m_wireDefs.clear();
         // the value the reset's signal is bound to: its bit, the rest 0 (unread)
-        const uint32_t rstShift
-            = cls.rstSelp ? VN_AS(cls.rstSelp->lsbp(), Const)->toUInt() : 0;
+        const uint32_t rstShift = cls.rstSelp ? VN_AS(cls.rstSelp->lsbp(), Const)->toUInt() : 0;
         const uint64_t active = (cls.rstNegated ? 0ULL : 1ULL) << rstShift;
         const uint64_t inactive = (cls.rstNegated ? 1ULL : 0ULL) << rstShift;
         const int rstWidth = std::max(1, cls.rstVarp->width());
@@ -7143,9 +7141,8 @@ private:
             for (const SDeferredDff& dd : m_deferred) {
                 if (dd.q != m.sync[i].q) continue;
                 SItem& it = addCell(dd.negedge ? "dffn_en" : "dff_en", newName("dff"));
-                it.params = {{"WIDTH", std::to_string(dd.width)},
-                             {"RESET_VAL", "0"},
-                             {"IS_ASYNC", "0"}};
+                it.params
+                    = {{"WIDTH", std::to_string(dd.width)}, {"RESET_VAL", "0"}, {"IS_ASYNC", "0"}};
                 pinIn(it, "clk", dd.clk);
                 it.pins.push_back({"rst", "1'b0"});
                 pinIn(it, "en", dd.en);
