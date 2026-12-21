@@ -7398,6 +7398,66 @@ private:
                 m_regsInBlock.emplace_back(sr.q, m.dataWidth);
                 continue;
             }
+            // One write port with a read at its address on its clock, and a read on another
+            // clock (lowRISC's display font, fstore2.v: written and read back from the bus on
+            // clk, read for the pixels on pclk): a true dual port, as block RAM has and Vivado
+            // and Yosys map it.  Port 1 writes and reads on the write clock, READ_FIRST as the
+            // RTL's nonblocking read gets the word before the write; port 2 reads on the other.
+            if (allSync && nw == 1 && nr == 2 && m.sync.size() >= 2
+                && !m.writes[0].clk.text.empty()) {
+                int same = -1;
+                int other = -1;
+                for (int i = 0; i < 2; ++i) {
+                    const SMem::SyncRead& sr = m.sync[i];
+                    if (sr.clk.text == m.writes[0].clk.text
+                        && sameSignal(m.readIdx[i], m.writes[0].idx)) {
+                        same = i;
+                    } else if (!sr.clk.text.empty() && sr.clk.text != m.writes[0].clk.text) {
+                        other = i;
+                    }
+                }
+                if (same >= 0 && other >= 0) {
+                    SItem& it = addCell("memory_tdp_sync", m.name + "_inst");
+                    it.keep = true;
+                    it.params = params;
+                    const SMem::Write& w = m.writes[0];
+                    const SMem::SyncRead& sr = m.sync[same];
+                    pinIn(it, "clk1", w.clk);
+                    pinIn(it, "en1", materialize(orBits(w.en, sr.en)));
+                    pinIn(it, "we1", w.en);
+                    pinIn(it, "addr1", addr(w.idx));
+                    pinIn(it, "wdata1", w.data);
+                    it.params.emplace_back("READ_FIRST1", "1");
+                    if (!writeImpliesRead(sr.path, w.path)) {
+                        // a write without the read loads the output too: hold it outside
+                        const std::string raw = sr.q + "__rd";
+                        declWire(raw, m.dataWidth);
+                        pinOut(it, "rdata1", raw, {raw});
+                        m_regsInBlock.emplace_back(raw, m.dataWidth);
+                        SExpr rawE = identExpr(raw, m.dataWidth);
+                        rawE.refs = {raw};
+                        SExpr qE = identExpr(sr.q, m.dataWidth);
+                        qE.refs = sr.qRefs;
+                        const SExpr readQ = newWire(1);
+                        plainDff(readQ.text, {readQ.text}, sr.en, w.clk, 1);
+                        const SExpr heldQ = newWire(m.dataWidth);
+                        plainDff(heldQ.text, {heldQ.text}, qE, w.clk, m.dataWidth);
+                        addAssign(sr.q, genMux(readQ, heldQ, rawE, m.dataWidth), sr.qRefs);
+                    } else {
+                        pinOut(it, "rdata1", sr.q, sr.qRefs);
+                        m_regsInBlock.emplace_back(sr.q, m.dataWidth);
+                    }
+                    const SMem::SyncRead& sr2 = m.sync[other];
+                    pinIn(it, "clk2", sr2.clk);
+                    pinIn(it, "en2", sr2.en);
+                    pinIn(it, "we2", constExpr(0, 1));
+                    pinIn(it, "addr2", addr(m.readIdx[other]));
+                    pinIn(it, "wdata2", zeroD);
+                    pinOut(it, "rdata2", sr2.q, sr2.qRefs);
+                    m_regsInBlock.emplace_back(sr2.q, m.dataWidth);
+                    continue;
+                }
+            }
             if (allSync && nw >= 1) {
                 for (size_t i = 0; i < nr && i < m.sync.size(); ++i) {
                     if (!m.sync[i].clk.text.empty() && !m.writes[0].clk.text.empty()
