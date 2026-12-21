@@ -1750,6 +1750,8 @@ private:
                     run(sp->stmtsp());
                 } else if (AstIf* const ip = VN_CAST(nodep, If)) {
                     run(eval(ip->condp()) ? ip->thensp() : ip->elsesp());  // whole branch list
+                } else if (AstCase* const cp = VN_CAST(nodep, Case)) {
+                    runCase(cp);
                 } else if (AstLoop* const lp = VN_CAST(nodep, Loop)) {
                     for (long long iter = 0;; ++iter) {
                         if (failed || iter > 1000000) {
@@ -1778,6 +1780,54 @@ private:
                 }
             }
         }
+        // case, casez, casex: the first item with a label equal to the selector runs, else
+        // the default.  A label's z (?) bits match anything in casez, and x as well in
+        // casex; in a plain case a label with x or z never matches the two-state values
+        // interpreted here, as in simulation.  case inside (ranges, sets) is not run.
+        void runCase(AstCase* cp) {
+            if (cp->caseInside()) {
+                failed = true;
+                return;
+            }
+            const uint64_t sel = eval(cp->exprp());
+            if (failed) return;
+            AstCaseItem* hitp = nullptr;
+            AstCaseItem* defaultp = nullptr;
+            for (AstCaseItem* ip = cp->itemsp(); ip && !hitp; ip = VN_AS(ip->nextp(), CaseItem)) {
+                if (ip->isDefault()) {
+                    defaultp = ip;
+                    continue;
+                }
+                for (AstNodeExpr* condp = ip->condsp(); condp && !hitp;
+                     condp = VN_AS(condp->nextp(), NodeExpr)) {
+                    const AstConst* const kp = VN_CAST(condp, Const);
+                    if (kp && kp->num().isFourState()) {
+                        if (!cp->casex() && !cp->casez()) continue;
+                        const V3Number& num = kp->num();
+                        if (num.width() > 64) {
+                            failed = true;
+                            return;
+                        }
+                        uint64_t care = 0;
+                        uint64_t value = 0;
+                        bool never = false;
+                        for (int b = 0; b < num.width(); ++b) {
+                            const bool wild
+                                = cp->casex() ? num.bitIsXZ(b) : num.bitIsZ(b);
+                            if (wild) continue;
+                            if (num.bitIsXZ(b)) never = true;  // casez: an x bit never matches
+                            care |= 1ULL << b;
+                            if (num.bitIs1(b)) value |= 1ULL << b;
+                        }
+                        if (!never && (sel & care) == value) hitp = ip;
+                    } else {
+                        if (eval(condp) == sel) hitp = ip;
+                        if (failed) return;
+                    }
+                }
+            }
+            if (AstCaseItem* const ip = hitp ? hitp : defaultp) run(ip->stmtsp());
+        }
         void runOne(AstNode* nodep) {  // one statement, not its siblings
             if (VN_IS(nodep, Comment) || VN_IS(nodep, Var)) return;
             if (AstNodeAssign* const ap = VN_CAST(nodep, NodeAssign)) {
@@ -1792,6 +1842,8 @@ private:
                 run(sp->stmtsp());
             } else if (AstIf* const ip = VN_CAST(nodep, If)) {
                 run(eval(ip->condp()) ? ip->thensp() : ip->elsesp());
+            } else if (AstCase* const cp = VN_CAST(nodep, Case)) {
+                runCase(cp);
             } else if (VN_IS(nodep, Loop)) {
                 AstNode* const nextp = nodep->nextp();
                 if (!nextp) {
@@ -2385,6 +2437,7 @@ private:
         bool rstAsync = false;
         const AstVar* rstVarp = nullptr;
         AstNodeExpr* rstCondp = nullptr;
+        AstSel* rstSelp = nullptr;  // async reset that is one bit of rstVarp (negedge v[k])
         bool rstNegated = false;
         std::string reason;
         bool neverFires = false;  // an edge on a constant: the block can be dropped safely
@@ -2413,7 +2466,8 @@ private:
         }
         // An edge is a plain signal (var set) or a one-bit select of one,
         // posedge v[k] (var null, the select in exprs): a bit of a vector or
-        // array can clock a register but is never matched as a reset.
+        // array can clock a register; a bit of a vector is the reset when the
+        // body tests it (the bit's signal, below).
         std::vector<std::pair<const AstVar*, bool>> edges;  // (var, negedge)
         std::vector<AstNodeExpr*>
             edgeExprs;  // parallel to edges: the item when not a plain signal
@@ -2486,14 +2540,24 @@ private:
         struct AsyncCtl final {
             const AstVar* varp;
             bool negedge;
+            size_t edge;  // index in edges
+        };
+        // the signal of edge i: a plain one, or the vector a one-bit Sel takes its bit of
+        // (posedge v[k] of an unpacked array, an ArraySel, is only ever a clock)
+        const auto edgeVar = [&](size_t i) -> const AstVar* {
+            if (edges[i].first) return edges[i].first;
+            if (const AstSel* const sp = VN_CAST(edgeExprs[i], Sel)) {
+                if (const AstVarRef* const vrp = VN_CAST(sp->fromp(), VarRef)) return vrp->varp();
+            }
+            return nullptr;
         };
         std::vector<AsyncCtl> asyncResets;  // in the order the body tests them
         const auto addCtl = [&](const AstVar* varp) {
             for (const AsyncCtl& r : asyncResets)
                 if (r.varp == varp) return;
-            for (const auto& e : edges) {
-                if (e.first && e.first == varp) {
-                    asyncResets.push_back({varp, e.second});
+            for (size_t i = 0; i < edges.size(); ++i) {
+                if (edgeVar(i) == varp) {
+                    asyncResets.push_back({varp, edges[i].second, i});
                     return;
                 }
             }
@@ -2512,8 +2576,7 @@ private:
         std::vector<AstNodeExpr*> clockExprs;
         for (size_t i = 0; i < edges.size(); ++i) {
             bool isRst = false;
-            for (const AsyncCtl& r : asyncResets)
-                isRst |= edges[i].first && r.varp == edges[i].first;
+            for (const AsyncCtl& r : asyncResets) isRst |= r.edge == i;
             if (!isRst) {
                 clocks.push_back(edges[i]);
                 clockExprs.push_back(edgeExprs[i]);
@@ -2528,6 +2591,29 @@ private:
             c.rstAsync = true;
             c.rstVarp = asyncResets[0].varp;
             c.rstNegated = asyncResets[0].negedge;
+            if (!edges[asyncResets[0].edge].first) {
+                // negedge v[k]: the vector is bound to a constant while the block is
+                // lowered, so the body may read it only through that same bit
+                AstSel* const selp = VN_AS(edgeExprs[asyncResets[0].edge], Sel);
+                const uint32_t lsb = VN_AS(selp->lsbp(), Const)->toUInt();
+                bool onlyThatBit = lsb < 64;
+                for (AstNode* sp = ap->stmtsp(); sp && onlyThatBit; sp = sp->nextp()) {
+                    sp->foreach([&](const AstVarRef* rp) {
+                        if (rp->varp() != c.rstVarp || !rp->access().isReadOrRW()) return;
+                        const AstSel* const up = VN_CAST(rp->backp(), Sel);
+                        onlyThatBit &= up && up->fromp() == rp && up->widthConst() == 1
+                                       && VN_IS(up->lsbp(), Const)
+                                       && VN_AS(up->lsbp(), Const)->toUInt() == lsb;
+                    });
+                }
+                if (!onlyThatBit) {
+                    c = Classification{};
+                    c.reason = "asynchronous reset from a bit of '" + varName(asyncResets[0].varp)
+                               + "', which the block also reads otherwise";
+                    return c;
+                }
+                c.rstSelp = selp;
+            }
             for (size_t i = 1; i < asyncResets.size(); ++i) {
                 warn("set/reset FF: secondary async control '" + varName(asyncResets[i].varp)
                      + "' recognised but not wired into the register cell");
@@ -3063,12 +3149,21 @@ private:
         m_rstAsync = true;
         m_rstVarp = cls.rstVarp;
         m_rstNegated = cls.rstNegated;
-        m_rstRaw = identExpr(varName(cls.rstVarp), 1);
+        if (cls.rstSelp) {
+            Env selEnv;  // the bit, from the vector as it is outside the block
+            m_rstRaw = materialize(lowerExpr(cls.rstSelp, selEnv));
+        } else {
+            m_rstRaw = identExpr(varName(cls.rstVarp), 1);
+        }
         m_rst = m_rstNegated ? materialize(notBit(m_rstRaw)) : m_rstRaw;
         m_resetMemWrites.clear();
         m_runMemWrites.clear();
         m_wireDefs.clear();
-        const uint64_t active = cls.rstNegated ? 0 : 1;
+        // the value the reset's signal is bound to: its bit, the rest 0 (unread)
+        const uint32_t rstShift
+            = cls.rstSelp ? VN_AS(cls.rstSelp->lsbp(), Const)->toUInt() : 0;
+        const uint64_t active = (cls.rstNegated ? 0ULL : 1ULL) << rstShift;
+        const uint64_t inactive = (cls.rstNegated ? 1ULL : 0ULL) << rstShift;
         const int rstWidth = std::max(1, cls.rstVarp->width());
 
         m_trackDefs = true;
@@ -3080,7 +3175,7 @@ private:
         m_inReset = false;
 
         Env env;
-        m_bind[cls.rstVarp] = constExpr(active ^ 1, rstWidth);
+        m_bind[cls.rstVarp] = constExpr(inactive, rstWidth);
         // a memory is not written while the reset is active
         m_pathCond.emplace_back(m_rstRaw, !m_rstNegated);
         m_resetGates = m_pathCond.size();
