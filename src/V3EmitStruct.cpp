@@ -7031,6 +7031,131 @@ private:
         return level.empty() ? constExpr(0, m.dataWidth) : level[0];
     }
 
+    // A memory with more ports than a RAM primitive has (many processes each writing a word
+    // or a part of one: the Lumiere GPU's vertex cache, rtl/gpu/vf/atg_vf_vc.v) is built as
+    // Yosys's memory_map and Vivado build it: a register per word, loaded by the writes that
+    // hit it in the order they come (a later write wins, a part-word write replaces only its
+    // part), and each asynchronous read a mux tree over the words.  The writes must share a
+    // clock.  False when there is nothing to build (no writes).
+    bool memoryAsRegisters(SMem& m, const std::function<std::string(size_t)>& rdName,
+                           const std::function<void(size_t)>& declRd) {
+        if (m.writes.empty()) return false;
+        for (const SMem::Write& w : m.writes) {
+            if (w.clk.text != m.writes[0].clk.text) {
+                errMsg("memory " + m.name + ": " + std::to_string(m.writes.size())
+                       + " write ports, more than a RAM has, on more than one clock ("
+                       + m.writes[0].clk.text + ", " + w.clk.text + ")");
+                return true;
+            }
+        }
+        if (!m.initFile.empty()) {
+            errMsg("memory " + m.name + ": " + std::to_string(m.writes.size())
+                   + " write ports and a $readmem file: as registers, its contents are not"
+                     " loaded");
+            return true;
+        }
+        const int dw = m.dataWidth;
+        const int aw = m.addrWidth;
+        warn("memory " + m.name + ": " + std::to_string(m.writes.size()) + " write and "
+             + std::to_string(m.readIdx.size()) + " read ports, more than a RAM has: built as "
+             + std::to_string(m.depth) + " registers of " + std::to_string(dw) + " bits");
+        const SExpr clk = m.writes[0].clk;
+        const SExpr one = constExpr(1, 1);
+        std::vector<SExpr> words;
+        for (int e = 0; e < m.depth; ++e) {
+            const std::string q = m.name + "__word" + std::to_string(e);
+            SDecl decl;
+            decl.name = q;
+            decl.width = dw;
+            decl.dir = VDirection::NONE;
+            m_wires.push_back(decl);
+            m_widths[q] = dw;
+            const SExpr cur = identExpr(q, dw);
+            SExpr next = cur;
+            for (const SMem::Write& w : m.writes) {
+                const SExpr a = resize(w.idx, aw, false);
+                const SExpr at = eqConst(a, static_cast<uint64_t>(e));
+                const SExpr hit = andBits(toBool(w.en), at);
+                if (hit.hasVal && !hit.val) continue;
+                SExpr val;
+                if (w.width > 0 && w.width < dw) {
+                    // the word with bits [lo +: width] replaced
+                    const SExpr part = w.data.width == dw ? sliceOf(w.data, w.lo, w.width)
+                                                          : resize(w.data, w.width, false);
+                    const SExpr base = materialize(next);
+                    std::string text = "{";
+                    std::vector<std::string> refs;
+                    auto piece = [&](const SExpr& x) {
+                        if (text.size() > 1) text += ", ";
+                        text += x.text;
+                        addRefs(refs, x.refs);
+                    };
+                    if (w.lo + w.width < dw)
+                        piece(sliceOf(base, w.lo + w.width, dw - w.lo - w.width));
+                    piece(materialize(part));
+                    if (w.lo > 0) piece(sliceOf(base, 0, w.lo));
+                    SExpr cat;
+                    cat.text = text + "}";
+                    cat.width = dw;
+                    cat.refs = refs;
+                    val = materialize(cat);
+                } else {
+                    val = resize(w.data, dw, false);
+                }
+                next = genMux(hit, next, val, dw);
+            }
+            SItem& it = addCell("dff_en", newName("dff"));
+            it.params = {{"WIDTH", std::to_string(dw)}, {"RESET_VAL", "0"}, {"IS_ASYNC", "0"}};
+            if (m.hasInitWords && dw <= 64 && e < static_cast<int>(m.initWords.size())
+                && m.initWords[e])
+                it.params.emplace_back("INIT_VAL", sizedHex(m.initWords[e], 64));
+            pinIn(it, "clk", clk);
+            it.pins.push_back({"rst", "1'b0"});
+            pinIn(it, "en", one);
+            pinIn(it, "d", next);
+            pinOut(it, "q", q, {q});
+            words.push_back(cur);
+        }
+        for (size_t i = 0; i < m.readIdx.size(); ++i) {
+            declRd(i);
+            const SExpr a = resize(m.readIdx[i], aw, false);
+            SExpr out;
+            if (a.hasVal) {
+                out = a.val < words.size() ? words[a.val] : constExpr(0, dw);
+            } else {
+                std::vector<SExpr> level = words;
+                level.resize(size_t{1} << aw, constExpr(0, dw));
+                const SExpr am = materialize(a);
+                for (int bit = 0; bit < aw; ++bit) {
+                    const SExpr sel = materialize(sliceOf(am, bit, 1));
+                    std::vector<SExpr> up;
+                    for (size_t k = 0; k + 1 < level.size(); k += 2)
+                        up.push_back(genMux(sel, level[k], level[k + 1], dw));
+                    level.swap(up);
+                }
+                out = level[0];
+            }
+            addAssign(rdName(i), out);
+        }
+        // a read held back to become a RAM's output register is a register after all
+        for (size_t i = 0; i < m.readIdx.size() && i < m.sync.size(); ++i) {
+            if (!m.sync[i].used) continue;
+            for (const SDeferredDff& dd : m_deferred) {
+                if (dd.q != m.sync[i].q) continue;
+                SItem& it = addCell(dd.negedge ? "dffn_en" : "dff_en", newName("dff"));
+                it.params = {{"WIDTH", std::to_string(dd.width)},
+                             {"RESET_VAL", "0"},
+                             {"IS_ASYNC", "0"}};
+                pinIn(it, "clk", dd.clk);
+                it.pins.push_back({"rst", "1'b0"});
+                pinIn(it, "en", dd.en);
+                pinIn(it, "d", dd.d);
+                pinOut(it, "q", dd.q, dd.qRefs);
+            }
+        }
+        return true;
+    }
+
     void emitMemories() {
         // Deterministic order: by name
         std::vector<SMem*> mems;
@@ -7080,9 +7205,6 @@ private:
                 warn("memory " + m.name + " is never accessed; dropped");
                 continue;
             }
-            if (nw > 2)
-                errMsg("memory " + m.name + ": " + std::to_string(nw)
-                       + " write ports, only 2 supported");
             auto rdName = [&](size_t i) { return m.name + "_rdata" + std::to_string(i + 1); };
             auto declRd = [&](size_t i) {
                 SDecl d;
@@ -7092,6 +7214,8 @@ private:
                 m_wires.push_back(d);
                 m_widths[d.name] = m.dataWidth;
             };
+            // more write ports than a RAM has, or more reads than two write ports leave
+            if ((nw > 2 || (nw == 2 && nr > 2)) && memoryAsRegisters(m, rdName, declRd)) continue;
             const SExpr clk = m.clk.text.empty() ? memClock() : m.clk;
             const SExpr zeroA = constExpr(0, m.addrWidth);
             const SExpr zeroD = constExpr(0, m.dataWidth);
