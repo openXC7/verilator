@@ -1579,6 +1579,42 @@ Summary:
    outputs along with P); otherwise it is a carry chain.  Off by default:
    independent partial products, LUT full adders and one carry chain.
 
+.. option:: --map-only-dual-rail
+
+   With :vlopt:`--map-only-output`, build the logic twice, on two rails that
+   share nothing: every LUT, flip-flop, latch, carry chain, wide multiplexer,
+   memory and DSP48E1 of the mapped netlist gets a twin that reads only
+   twins and carries the complement.  Faults confined to one rail, however
+   many, can make the rails differ but not agree on a wrong value.  It is
+   the last step, after ABC, the constant and polarity passes and retiming,
+   and adds no LUT level to a path.
+
+   The source says where the result goes with one instance of a black box,
+   named to :vlopt:`--struct-only-blackbox`::
+
+      module DUAL_RAIL_ERROR (input clk, input clear, output [1:0] rails);
+
+   which is replaced by checkers comparing, on every clock, every doubled
+   register bit, and every signal that leaves the rails for a pin, a black
+   box or a flip-flop that is not doubled; they are dual-rail themselves,
+   with one tree per clock domain.
+   ``rails`` is ``2'b01`` until a difference is found and then anything else,
+   until ``clear``.  Without that instance nothing would read the second
+   rail, and it is an error.
+
+   Not doubled are clocks, IO buffers, black boxes, and a flip-flop whose
+   data comes directly from one of those: the first stage of a synchronizer,
+   where two flip-flops could settle differently.  Flip-flops that read such
+   an input through logic are counted in a warning.  The cells have an
+   attribute ``DUAL_RAIL``: ``1``, ``2``, ``check`` or ``single``.  Nothing
+   here keeps the rails apart in placement or routing.
+
+.. option:: --map-only-dual-rail-single-bram
+
+   With :vlopt:`--map-only-dual-rail`, keep one copy of each block RAM, on
+   the first rail, for memories that carry check bits of their own; what the
+   rails would write, and where, is compared instead.
+
 .. option:: --map-only-edif <filename>
 
    Emit the mapped netlist of :vlopt:`--map-only-output` (which it implies)

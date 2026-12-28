@@ -18,6 +18,8 @@
 //        LDCE/LDPE, CARRY4 chains, DSP48E1 multipliers, RAMB36E1 tiles
 //        (System-Verilog-suite's validated geometry), RAM64X1D distributed
 //        RAM, IBUF/OBUF/IBUFDS/BUFG pass-through cells.
+//     -> with --map-only-dual-rail, a second rail beside the first and checkers
+//        between them (DualRail)
 //
 //   Hard-cell choices made here, after the netlist is elaborated:
 //     - a multiply whose operands fit 25 x 18 bits below their sign
@@ -4358,8 +4360,7 @@ private:
     // Logic nothing reads, as nextpnr's packer removes it (sweep_unread_logic): a cell is live
     // if it is not plain logic (IO and clock buffers, MMCMs, block RAMs, DSP48E1s), has a KEEP
     // or DONT_TOUCH attribute or drives a top output, or if a live cell reads it.  A closure
-    // from those, so a loop of logic that only reads itself goes too.  Then every cell left
-    // goes into the netlist.
+    // from those, so a loop of logic that only reads itself goes too.
     void sweepUnread() {
         static const std::set<std::string> plain
             = {"LUT1",     "LUT2",     "LUT3",     "LUT4",     "LUT5",     "LUT6",   "FDRE",
@@ -4399,16 +4400,17 @@ private:
         }
         std::map<std::string, int> removed;
         int nRemoved = 0;
+        std::vector<Pending> kept;
         for (size_t i = 0; i < m_pending.size(); ++i) {
             if (live[i]) {
-                commitCell(m_pending[i]);
+                kept.push_back(m_pending[i]);
             } else {
                 UINFO(5, "map-sweep: " << m_pending[i].type << " " << m_pending[i].name);
                 ++removed[m_pending[i].type];
                 ++nRemoved;
             }
         }
-        m_pending.clear();
+        m_pending = std::move(kept);
         if (nRemoved && v3Global.opt.structOnlyReport()) {
             std::cerr << "%Info: map-sweep: removed " << nRemoved << " cells nothing reads:";
             for (const auto& kv : removed) std::cerr << " " << kv.second << " " << kv.first;
@@ -4486,6 +4488,490 @@ private:
         for (size_t i = 0; i < nets.size(); ++i) s += (i ? ", " : "") + nets[i];
         return s + "]";
     }
+
+    // ---- dual rail ----
+    // --map-only-dual-rail: every cell of the finished netlist gets a twin, and the twins read only
+    // twins, so no logic is shared between the two rails.  A signal's twin normally carries its
+    // complement; one from a cell whose function has no dual (a block RAM, a DSP48E1) carries the
+    // signal itself.  An upset, or any number of them, confined to one rail can then make the rails
+    // disagree but never make them agree on a wrong value.  It runs last, on the cells as they
+    // will be written: before abc the two rails would be one node of the AIG (a signal and its
+    // complement always are), and strash would merge them.
+    //
+    // Not doubled: clocks, IO and clock buffers, black boxes, and a flip-flop that samples such a
+    // cell's output directly -- the first stage of a synchronizer, where two flip-flops could
+    // settle differently on the same edge.
+    //
+    // A black box DUAL_RAIL_ERROR(input clk, input clear, output [1:0] rails) in the source is
+    // replaced by the checkers: every doubled register bit is compared on every clock, and every
+    // doubled signal where it leaves the rails (for a pin, a black box, a flip-flop that is not
+    // doubled), by a tree per clock domain that is dual-rail itself.  rails is 2'b01 until a difference is found,
+    // and then anything else, until clear.
+    class DualRail final {
+        using Pins = std::vector<std::pair<std::string, std::string>>;
+        // A net of the first rail, as the second one has it
+        struct Twin final {
+            std::string net;
+            bool inverted;  // it carries the complement
+        };
+        Mapper& m;
+        std::vector<Pending> m_out;
+        std::unordered_map<std::string, Twin> m_twin;
+        std::unordered_map<std::string, size_t> m_driver;  // net -> its cell in m.m_pending
+        std::unordered_map<std::string, std::string> m_other[2];  // net -> its twin made (0) true, (1) inverted
+        std::map<std::string, std::vector<std::pair<std::string, std::string>>>
+            m_checked;  // clock pin -> pairs to compare, second one inverted
+        int m_ids = 0;
+        const bool m_singleBram;
+
+        static bool isConst(const std::string& n) { return n.empty() || n[0] == '"'; }
+        static bool isLut(const std::string& t) { return t.size() == 4 && t.rfind("LUT", 0) == 0; }
+        static bool isFf(const std::string& t) { return t.rfind("FD", 0) == 0; }
+        static bool isLatch(const std::string& t) { return t.rfind("LDCE", 0) == 0 || t.rfind("LDPE", 0) == 0; }
+        static bool isLutRam(const std::string& t) {
+            return t == "RAM32X1S" || t == "RAM32X1D" || t == "RAM64X1S" || t == "RAM64X1D"
+                   || t == "RAM256X1S";
+        }
+        static bool isBram(const std::string& t) { return t == "RAMB36E1" || t == "RAMB18E1"; }
+        static bool isClockPin(const std::string& p) {
+            return p == "C" || p == "CLK" || p == "WCLK" || p == "CLKARDCLK" || p == "CLKBWRCLK";
+        }
+        // Copied as it is, everything in true polarity
+        bool copied(const std::string& t) const {
+            return t == "DSP48E1" || (isBram(t) && !m_singleBram);
+        }
+        bool doubled(const Pending& c) const {
+            const std::string& t = c.type;
+            if (isFf(t)) return !samplesSingle(c);
+            return isLut(t) || isLatch(t) || isLutRam(t) || copied(t) || t == "MUXF7"
+                   || t == "MUXF8" || t == "CARRY4";
+        }
+        static std::string pin(const Pins& pins, const std::string& name) {
+            for (const auto& p : pins)
+                if (p.first == name) return splitBits(p.second).at(0);
+            return "";
+        }
+        bool singleNet(const std::string& n) const {
+            if (isConst(n)) return false;
+            const auto it = m_driver.find(n);
+            if (it == m_driver.end()) return true;  // a top input
+            const Pending& c = m.m_pending[it->second];
+            return !isFf(c.type) && !doubled(c) && !isBram(c.type);
+        }
+        bool samplesSingle(const Pending& c) const { return singleNet(pin(c.ins, "D")); }
+        static std::string flipped(const std::string& s) {  // the digits of a quoted bit string
+            std::string r = s;
+            for (char& ch : r) ch = ch == '0' ? '1' : ch == '1' ? '0' : ch;
+            return r;
+        }
+        static std::string digits(const std::string& j) {
+            std::string r;
+            for (const char ch : j)
+                if (ch != '"') r += ch;
+            return r;
+        }
+        static std::string param(const Pending& c, const std::string& name) {
+            for (const auto& p : c.params)
+                if (p.first == name) return p.second;
+            return "";
+        }
+        void add(const std::string& type, const std::string& name, const std::string& path,
+                 const Pins& params, const Pins& ins, const Pins& outs, const char* rail) {
+            m_out.push_back(
+                {type, name, path, "", params, ins, outs, {{"DUAL_RAIL", std::string("\"") + rail + "\""}}});
+        }
+        // The twin of a LUT, or its complement: each input in whichever polarity it is there,
+        // the table permuted to suit
+        void lutTwin(const Pending& c, const std::string& out, bool inverted, const std::string& name) {
+            Pins ins;
+            unsigned mask = 0;
+            for (size_t i = 0; i < c.ins.size(); ++i) {
+                const std::string n = splitBits(c.ins[i].second).at(0);
+                // ins are I0, I1, ... in some order: the pin's own number is what counts
+                const int k = c.ins[i].first.at(1) - '0';
+                std::string t = n;
+                const auto it = m_twin.find(n);
+                if (it != m_twin.end()) {
+                    t = it->second.net;
+                    if (it->second.inverted) mask |= 1U << k;
+                }
+                ins.emplace_back(c.ins[i].first, "[" + t + "]");
+            }
+            const std::string init = digits(param(c, "INIT"));  // MSB first
+            const unsigned size = init.size();
+            std::string r(size, '0');
+            for (unsigned i = 0; i < size; ++i) {
+                const bool v = init[size - 1 - (i ^ mask)] == '1';
+                r[size - 1 - i] = v != inverted ? '1' : '0';
+            }
+            add(c.type, name, c.path, {{"INIT", "\"" + r + "\""}}, ins, {{"O", "[" + out + "]"}},
+                "2");
+        }
+        // The second rail's version of net n, in the polarity asked for
+        std::string rail(const std::string& n, bool inverted) {
+            if (isConst(n)) return inverted ? flipped(n) : n;
+            const auto it = m_twin.find(n);
+            const Twin t = it == m_twin.end() ? Twin{n, false} : it->second;
+            if (t.inverted == inverted) return t.net;
+            const auto mit = m_other[inverted].find(n);
+            if (mit != m_other[inverted].end()) return mit->second;
+            const std::string o = m.newNet();
+            m_other[inverted].emplace(n, o);
+            const auto dit = m_driver.find(n);
+            if (it != m_twin.end() && dit != m_driver.end() && isLut(m.m_pending[dit->second].type)) {
+                const Pending& c = m.m_pending[dit->second];
+                lutTwin(c, o, inverted, c.name + "_drn");  // no slower than the LUT itself
+            } else {
+                add("LUT1", "drinv_" + std::to_string(m_ids++), "", {{"INIT", "\"01\""}},
+                    {{"I0", "[" + t.net + "]"}}, {{"O", "[" + o + "]"}}, "2");
+            }
+            return o;
+        }
+        std::string rails(const std::string& bus, bool inverted) {
+            std::vector<std::string> v;
+            for (const std::string& n : splitBits(bus)) v.push_back(rail(n, inverted));
+            return bitsJson(v);
+        }
+        std::string twinsOf(const std::string& bus) const {
+            std::vector<std::string> v;
+            for (const std::string& n : splitBits(bus)) v.push_back(isConst(n) ? n : m_twin.at(n).net);
+            return bitsJson(v);
+        }
+        void makeTwin(const Pending& c) {
+            const std::string& t = c.type;
+            const std::string name = c.name + "_dr";
+            if (isLut(t)) {
+                const std::string o = pin(c.outs, "O");
+                lutTwin(c, m_twin.at(o).net, m_twin.at(o).inverted, name);
+                return;
+            }
+            Pins ins, outs, params = c.params;
+            std::string type = t;
+            for (const auto& p : c.outs) outs.emplace_back(p.first, twinsOf(p.second));
+            if (copied(t)) {
+                for (const auto& p : c.ins)
+                    ins.emplace_back(p.first, isClockPin(p.first) ? p.second : rails(p.second, false));
+            } else if (isFf(t) || isLatch(t)) {
+                // Reset to 1 where the first rail's is reset to 0; enables and resets are true
+                static const std::map<std::string, std::pair<std::string, std::string>> pair{
+                    {"FDRE", {"FDSE", "S"}},      {"FDSE", {"FDRE", "R"}},
+                    {"FDCE", {"FDPE", "PRE"}},    {"FDPE", {"FDCE", "CLR"}},
+                    {"FDRE_1", {"FDSE_1", "S"}},  {"FDSE_1", {"FDRE_1", "R"}},
+                    {"FDCE_1", {"FDPE_1", "PRE"}}, {"FDPE_1", {"FDCE_1", "CLR"}},
+                    {"LDCE", {"LDPE", "PRE"}},    {"LDPE", {"LDCE", "CLR"}}};
+                type = pair.at(t).first;
+                for (const auto& p : c.ins) {
+                    if (isClockPin(p.first)) {
+                        ins.push_back(p);
+                    } else if (p.first == "D") {
+                        ins.emplace_back("D", rails(p.second, true));
+                    } else {
+                        const bool reset = p.first == "R" || p.first == "S" || p.first == "CLR"
+                                           || p.first == "PRE";
+                        ins.emplace_back(reset ? pair.at(t).second : p.first,
+                                         rails(p.second, false));
+                    }
+                }
+                const std::string init = param(c, "INIT");
+                const bool one = init.empty() ? (t == "FDSE" || t == "FDPE" || t == "LDPE")
+                                              : digits(init) == "1";
+                params = {{"INIT", one ? "\"0\"" : "\"1\""}};
+            } else if (t == "MUXF7" || t == "MUXF8") {
+                // the select's complement picks the other input
+                ins = {{"I0", "[" + rail(pin(c.ins, "I1"), true) + "]"},
+                       {"I1", "[" + rail(pin(c.ins, "I0"), true) + "]"},
+                       {"S", "[" + rail(pin(c.ins, "S"), true) + "]"}};
+            } else if (t == "CARRY4") {
+                // O = S ^ C and CO = S ? C : DI are their own duals in C and DI for the same S.
+                // The carry in is CI | CYINIT, one of them 0: that one stays 0.
+                const std::string ci = pin(c.ins, "CI");
+                const bool chained = ci != "\"0\"" && !ci.empty();
+                ins = {{"CI", "[" + (chained ? rail(ci, true) : std::string("\"0\"")) + "]"},
+                       {"CYINIT", "[" + (chained ? std::string("\"0\"") : rail(pin(c.ins, "CYINIT"), true)) + "]"}};
+                for (const auto& p : c.ins) {
+                    if (p.first == "DI") ins.emplace_back("DI", rails(p.second, true));
+                    if (p.first == "S") ins.emplace_back("S", rails(p.second, false));
+                }
+            } else {  // distributed RAM: the complement of the data at the complement of the address
+                for (const auto& p : c.ins)
+                    ins.emplace_back(p.first, isClockPin(p.first)
+                                                  ? p.second
+                                                  : rails(p.second, p.first != "WE"));
+                std::string init = digits(param(c, "INIT"));
+                const size_t words = t == "RAM256X1S" ? 256 : t.rfind("RAM64", 0) == 0 ? 64 : 32;
+                if (init.size() < words) init = std::string(words - init.size(), '0') + init;
+                std::reverse(init.begin(), init.end());
+                params = {{"INIT", "\"" + flipped(init) + "\""}};
+            }
+            add(type, name, c.path, params, ins, outs, "2");
+        }
+        // ---- checkers ----
+        std::string lut(const std::vector<std::string>& in, const std::function<bool(unsigned)>& f) {
+            Pins ins;
+            for (size_t i = 0; i < in.size(); ++i)
+                ins.emplace_back("I" + std::to_string(i), "[" + in[i] + "]");
+            std::string init(1U << in.size(), '0');
+            for (unsigned i = 0; i < init.size(); ++i)
+                if (f(i)) init[init.size() - 1 - i] = '1';
+            const std::string o = m.newNet();
+            add("LUT" + std::to_string(in.size()), "drchk_" + std::to_string(m_ids++), "",
+                {{"INIT", "\"" + init + "\""}}, ins, {{"O", "[" + o + "]"}}, "check");
+            return o;
+        }
+        void ffTo(const std::string& q, const std::string& d, const std::string& clk, bool init) {
+            const bool neg = clk[0] == '!';
+            add(neg ? "FDRE_1" : "FDRE", "drreg_" + std::to_string(m_ids++), "",
+                {{"INIT", init ? "\"1\"" : "\"0\""}},
+                {{"C", "[" + (neg ? clk.substr(1) : clk) + "]"},
+                 {"CE", "[\"1\"]"},
+                 {"D", "[" + d + "]"},
+                 {"R", "[\"0\"]"}},
+                {{"Q", "[" + q + "]"}}, "check");
+        }
+        std::string ff(const std::string& d, const std::string& clk, bool init) {
+            const std::string q = m.newNet();
+            ffTo(q, d, clk, init);
+            return q;
+        }
+        using Pair = std::pair<std::string, std::string>;
+        // Three pairs become one, valid (its halves differ) if they all are.  Which way round it
+        // is follows the parity of the data, so a checker that is stuck shows as well.
+        Pair reduce(std::vector<Pair> v, const std::string& clk) {
+            while (v.size() > 1) {
+                std::vector<Pair> next;
+                for (size_t i = 0; i < v.size(); i += 3) {
+                    const size_t n = std::min<size_t>(3, v.size() - i);
+                    if (n == 1) {
+                        next.push_back(v[i]);
+                        continue;
+                    }
+                    std::vector<std::string> in;
+                    for (size_t k = 0; k < n; ++k) {
+                        in.push_back(v[i + k].first);
+                        in.push_back(v[i + k].second);
+                    }
+                    const auto half = [n](unsigned x, bool second) {
+                        bool parity = second;
+                        for (size_t k = 0; k < n; ++k, x >>= 2) {
+                            if ((x & 1) == ((x >> 1) & 1)) return false;
+                            parity ^= x & 1;
+                        }
+                        return parity;
+                    };
+                    next.emplace_back(ff(lut(in, [&](unsigned x) { return half(x, false); }), clk, false),
+                                      ff(lut(in, [&](unsigned x) { return half(x, true); }), clk, true));
+                }
+                v = next;
+            }
+            return v[0];
+        }
+        void checkers(const Pending& e) {
+            const std::string home = pin(e.ins, "clk"), clear = pin(e.ins, "clear");
+            const std::vector<std::string> rails = splitBits(e.outs.at(0).second);
+            if (home.empty() || rails.size() != 2)
+                v3fatal("Synthesis: DUAL_RAIL_ERROR is not (input clk, input clear, output [1:0] rails)");
+            std::vector<Pair> done;
+            size_t pairs = 0;
+            for (auto& kv : m_checked) {
+                pairs += kv.second.size();
+                const Pair r = reduce(kv.second, kv.first);
+                std::string cl = clear.empty() ? "\"0\"" : clear;
+                if (kv.first != home && !isConst(cl)) cl = ff(ff(cl, kv.first, false), kv.first, false);
+                // (1, 0) as long as the pair is valid; each half remembers for itself
+                const std::string s = m.newNet(), sn = m.newNet();
+                const auto ok = [](unsigned x, bool s) {
+                    return ((x >> 3) & 1) || (s && ((x >> 1) & 1) != ((x >> 2) & 1));
+                };
+                ffTo(s, lut({s, r.first, r.second, cl}, [&](unsigned x) { return ok(x, x & 1); }), kv.first, true);
+                ffTo(sn, lut({sn, r.first, r.second, cl}, [&](unsigned x) { return !ok(x, !(x & 1)); }), kv.first, false);
+                Pair p{s, sn};
+                if (kv.first != home)
+                    p = {ff(ff(s, home, true), home, true), ff(ff(sn, home, false), home, false)};
+                done.push_back(p);
+            }
+            std::vector<std::string> all, any;
+            for (const Pair& p : done) {
+                all.push_back(p.first);
+                any.push_back(p.second);
+            }
+            const auto tree = [&](std::vector<std::string> v, bool isAnd, const std::string& out) {
+                while (v.size() > 1) {
+                    std::vector<std::string> next;
+                    for (size_t i = 0; i < v.size(); i += 6) {
+                        const std::vector<std::string> in(v.begin() + i,
+                                                          v.begin() + std::min(i + 6, v.size()));
+                        const unsigned full = (1U << in.size()) - 1;
+                        next.push_back(lut(in, [&](unsigned x) { return isAnd ? x == full : x != 0; }));
+                    }
+                    v = next;
+                }
+                add("LUT1", "drchk_" + std::to_string(m_ids++), "", {{"INIT", "\"10\""}},
+                    {{"I0", "[" + (v.empty() ? std::string(isAnd ? "\"1\"" : "\"0\"") : v[0]) + "]"}},
+                    {{"O", "[" + out + "]"}}, "check");
+            };
+            tree(all, true, rails[0]);
+            tree(any, false, rails[1]);
+            if (v3Global.opt.structOnlyReport())
+                std::cerr << "%Info: map-dual-rail: " << pairs << " pairs compared in "
+                          << m_checked.size() << " clock domains\n";
+        }
+
+    public:
+        explicit DualRail(Mapper& mapper)
+            : m{mapper}
+            , m_singleBram{v3Global.opt.mapOnlyDualRailSingleBram()} {}
+        void run() {
+            const std::vector<Pending>& cells = m.m_pending;
+            for (size_t i = 0; i < cells.size(); ++i)
+                for (const auto& p : cells[i].outs)
+                    for (const std::string& n : splitBits(p.second))
+                        if (!isConst(n)) m_driver.emplace(n, i);
+            std::vector<bool> twice(cells.size());
+            for (size_t i = 0; i < cells.size(); ++i) {
+                if (!(twice[i] = doubled(cells[i]))) continue;
+                for (const auto& p : cells[i].outs)
+                    for (const std::string& n : splitBits(p.second))
+                        if (!isConst(n)) m_twin.emplace(n, Twin{m.newNet(), !copied(cells[i].type)});
+            }
+            int nDoubled = 0, nSync = 0, nAsync = 0;
+            const Pending* errorp = nullptr;
+            // Whether what a net carries comes, through logic alone, from a cell that is not doubled
+            std::unordered_map<std::string, bool> memo;
+            const std::function<bool(const std::string&)> fromSingle = [&](const std::string& n) {
+                if (isConst(n)) return false;
+                const auto mit = memo.find(n);
+                if (mit != memo.end()) return mit->second;
+                memo[n] = false;
+                bool r = singleNet(n);
+                const auto it = m_driver.find(n);
+                if (!r && it != m_driver.end()) {
+                    const Pending& c = cells[it->second];
+                    if (isLut(c.type) || c.type == "MUXF7" || c.type == "MUXF8" || c.type == "CARRY4")
+                        for (const auto& p : c.ins)
+                            for (const std::string& i : splitBits(p.second)) r |= fromSingle(i);
+                }
+                return memo[n] = r;
+            };
+            for (size_t i = 0; i < cells.size(); ++i) {
+                const Pending& c = cells[i];
+                if (c.type == "DUAL_RAIL_ERROR") {
+                    if (errorp) v3error("Synthesis: more than one DUAL_RAIL_ERROR");
+                    errorp = &c;
+                    continue;
+                }
+                m_out.push_back(c);
+                m_out.back().attrs.emplace_back("DUAL_RAIL", twice[i] ? "\"1\"" : "\"single\"");
+                if (twice[i]) {
+                    ++nDoubled;
+                    makeTwin(c);
+                } else if (isFf(c.type)) {
+                    ++nSync;
+                }
+                if (isFf(c.type) && twice[i]) {
+                    const std::string clk = (c.type.back() == '1' ? "!" : "") + pin(c.ins, "C");
+                    m_checked[clk].emplace_back(pin(c.outs, "Q"), rail(pin(c.outs, "Q"), true));
+                    bool async = false;
+                    for (const auto& p : c.ins) async |= !isClockPin(p.first) && fromSingle(pin(c.ins, p.first));
+                    if (async) {
+                        ++nAsync;
+                        UINFO(4, "map-dual-rail: " << c.name << " samples logic from outside");
+                    }
+                }
+                if (isBram(c.type) && m_singleBram) {
+                    // One copy, written from the first rail: what it is given is compared instead
+                    for (const auto& p : c.ins) {
+                        if (isClockPin(p.first) || p.first.rfind("CASCADE", 0) == 0) continue;
+                        const char* const ck = p.first.back() == 'B' || p.first.rfind("WEB", 0) == 0
+                                                       || p.first.find("BWR") != std::string::npos
+                                                       || p.first == "DIBDI" || p.first == "DIPBDIP"
+                                                   ? "CLKBWRCLK"
+                                                   : "CLKARDCLK";
+                        for (const std::string& n : splitBits(p.second))
+                            if (m_twin.count(n)) m_checked[pin(c.ins, ck)].emplace_back(n, rail(n, true));
+                    }
+                }
+            }
+            // Logic between the last register and the way out has no register to be compared at.  It
+            // is sampled by the clock of the registers it comes from, if that is one clock.
+            std::unordered_map<std::string, std::string> clocks;  // net -> clock, "" none, "*" several
+            const std::function<std::string(const std::string&)> clockOf
+                = [&](const std::string& n) -> std::string {
+                const auto dit = m_driver.find(n);
+                if (isConst(n) || dit == m_driver.end()) return "";
+                const auto cit = clocks.find(n);
+                if (cit != clocks.end()) return cit->second;
+                clocks[n] = "";
+                const Pending& c = cells[dit->second];
+                std::string r;
+                const auto join = [&r](const std::string& k) {
+                    if (!k.empty()) r = r.empty() || r == k ? k : "*";
+                };
+                const bool clocked = isFf(c.type) || isBram(c.type);
+                for (const auto& p : c.ins) {
+                    if (isClockPin(p.first)) {
+                        const std::string k = splitBits(p.second).at(0);
+                        if (!isConst(k)) join((isFf(c.type) && c.type.back() == '1' ? "!" : "") + k);
+                    } else if (!clocked && (doubled(c) || c.type == "DSP48E1")) {
+                        for (const std::string& i : splitBits(p.second)) join(clockOf(i));
+                    }
+                }
+                return clocks[n] = r;
+            };
+            int nMixed = 0;
+            for (size_t i = 0; i < cells.size(); ++i) {
+                const Pending& c = cells[i];
+                if (twice[i] || &c == errorp || isBram(c.type) || c.type.rfind("BUF", 0) == 0
+                    || c.type.rfind("MMCM", 0) == 0 || c.type.rfind("PLL", 0) == 0)
+                    continue;
+                for (const auto& p : c.ins)
+                    for (const std::string& n : splitBits(p.second)) {
+                        if (!m_twin.count(n)) continue;
+                        const std::string k = clockOf(n);
+                        if (k == "*" || k.empty())
+                            ++nMixed;
+                        else
+                            m_checked[k].emplace_back(n, rail(n, true));
+                    }
+            }
+            for (const PortRec& pr : m.m_portRecs) {  // without output buffers
+                if (pr.dir == "input") continue;
+                for (const std::string& n : pr.bits) {
+                    if (!m_twin.count(n)) continue;
+                    const std::string k = clockOf(n);
+                    if (k == "*" || k.empty())
+                        ++nMixed;
+                    else
+                        m_checked[k].emplace_back(n, rail(n, true));
+                }
+            }
+            if (nMixed)
+                m.m_warnings.push_back(std::to_string(nMixed)
+                                       + " signals leave the two rails from logic of several clocks,"
+                                         " or of none, and are not compared there");
+            for (auto& kv : m_checked) {  // a net on several pins needs one comparison
+                std::sort(kv.second.begin(), kv.second.end());
+                kv.second.erase(std::unique(kv.second.begin(), kv.second.end()), kv.second.end());
+            }
+            if (nAsync)
+                m.m_warnings.push_back(
+                    std::to_string(nAsync)
+                    + " doubled flip-flops read logic fed straight from pins or black boxes: if those"
+                      " are not synchronous to the clock the rails can differ without a fault"
+                      " (--debugi-V3EmitMap 4 names them)");
+            if (errorp) {
+                checkers(*errorp);
+            } else {
+                v3error("--map-only-dual-rail needs an instance of the black box DUAL_RAIL_ERROR(input"
+                        " clk, input clear, output [1:0] rails), read by something, to report"
+                        " differences between the rails to");
+            }
+            if (v3Global.opt.structOnlyReport())
+                std::cerr << "%Info: map-dual-rail: " << nDoubled << " cells doubled, " << nSync
+                          << " synchronizing flip-flops left single\n";
+            m.m_pending = std::move(m_out);
+            m.m_ncells = m.m_pending.size();
+        }
+    };
 
     // ---- register polarity ----
     // A register read only in complement -- its Q feeding carry-chain S / DI
@@ -5563,6 +6049,12 @@ private:
             port(kv.first, inout ? "inout" : "output", nets);
         }
         sweepUnread();
+        if (v3Global.opt.mapOnlyDualRail()) {
+            DualRail{*this}.run();
+            sweepUnread();
+        }
+        for (const Pending& c : m_pending) commitCell(c);
+        m_pending.clear();
         // Named nets whose bits are all fabric sources (PIs: inputs, register
         // Qs, cell outputs) or constants keep their names, for debugging and
         // for nextpnr reports; nets with no driver at all are reported.

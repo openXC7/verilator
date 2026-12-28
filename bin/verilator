@@ -514,6 +514,8 @@ detailed descriptions of these arguments.
     --map-only-abc-script <script>      ABC commands for the mapping (replaces the built-in script)
     --map-only-bram-cascade     Build deep memories as cascaded RAMB36E1 pairs
     --map-only-dsp-cascade      Build wide multiplies as cascaded DSP48E1 rows, registered sums in P
+    --map-only-dual-rail        Double the mapped logic on two complementary rails, with checkers
+    --map-only-dual-rail-single-bram  With --map-only-dual-rail, keep one copy of each block RAM
     --map-only-keep-equivalent-registers  Do not merge registers with identical logic
     --map-only-keep-sum-chains  Keep chained additions as chains, not balanced trees
     --map-only-keep-temps       Keep the AIGER/BLIF files exchanged with ABC

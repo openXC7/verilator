@@ -331,6 +331,8 @@ private:
     double m_mapOnlyPeriod = 0;  // main switch: --map-only-period
     double m_mapOnlyTimingMargin = -1;  // main switch: --map-only-timing-margin (-1: a fifth of the period)
     bool m_mapOnlyKeepSumChains = false;  // main switch: --map-only-keep-sum-chains
+    bool m_mapOnlyDualRail = false;  // main switch: --map-only-dual-rail
+    bool m_mapOnlyDualRailSingleBram = false;  // main switch: --map-only-dual-rail-single-bram
     bool m_mapOnlyKeepUnread = false;  // main switch: --map-only-keep-unread
     bool m_lintOnly = false;        // main switch: --lint-only
     bool m_gmake = false;           // main switch: --make gmake
@@ -825,6 +827,8 @@ public:
         return m_mapOnlyMaxFanout >= 0 ? m_mapOnlyMaxFanout : mapOnlyTiming() ? 32 : 0;
     }
     bool mapOnlyKeepSumChains() const { return m_mapOnlyKeepSumChains; }
+    bool mapOnlyDualRail() const { return m_mapOnlyDualRail; }
+    bool mapOnlyDualRailSingleBram() const { return m_mapOnlyDualRailSingleBram; }
     bool mapOnlyKeepUnread() const { return m_mapOnlyKeepUnread; }
     const std::set<string>& structOnlyBlackbox() const { return m_structOnlyBlackbox; }
     bool structOnlyXilinxRtl() const { return m_structOnlyXilinxRtl; }
